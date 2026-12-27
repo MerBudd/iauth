@@ -2607,6 +2607,35 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
+// GET /v1/configurator/status, true only when the daemon answers that there is no session.
+static bool configurator_signed_out() {
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
+    return false;
+  }
+  id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
+                                              options:0 error:nil];
+  return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+}
+
+// "App Not Compatible" is a dead end when all that is missing is the Configurator session. Say so, and
+// where to start one: Apple wants a two-factor code for it, which only the iAuth app can ask for.
+static id ask_for_configurator_sign_in(id response) {
+  if (![response isKindOfClass:[NSDictionary class]]) return response;
+  NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
+  if (![dialog isKindOfClass:[NSDictionary class]]) return response;
+  bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+  NSMutableDictionary* pointer = [dialog mutableCopy];
+  pointer[@"message"] = chinese ? @"需要在 iAuth 中登录" : @"Sign In with iAuth";
+  pointer[@"explanation"] = chinese
+      ? @"此 App 未向 Mac 提供。请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载。"
+      : @"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again.";
+  NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
+  copy[@"dialog"] = pointer;
+  return copy;
+}
+
 // Schedule Configurator session bootstrap AFTER /auth/v1/native/fast succeeds (avoids HTTP 429 race).
 static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
   if (!jbody.length) return;
@@ -2876,8 +2905,13 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
+              id answer = origDecoded;
+              if (isIncompat && configurator_signed_out()) {
+                logf("Configurator session missing: pointing the dialog to the iAuth app");
+                answer = ask_for_configurator_sign_in(origDecoded);
+              }
               if (orig_purchase_proto_handle) {
-                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, origDecoded, wrapped);
+                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer, wrapped);
               }
             }
           });
