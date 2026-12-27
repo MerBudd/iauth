@@ -61,6 +61,9 @@ with the same API. Using an in-process browser avoids `UIDocumentPickerViewContr
 `DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries
 unsupported FPFS ACLs on iDroid.
 Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
+Its texts are in `<language>.lproj/Localizable.strings` with the English text as the key, in the languages
+iDroid is translated into; `tests/test_app_localizations.py` checks that none is missing. `AuthCompat` reads
+the same tables for the App Store dialog that points to the app.
 For CSRF protection, mutating endpoints accept only `application/octet-stream` for
 `/v1/fairplay/import` and `application/json` for the other POSTs (415 otherwise); the app and
 `AuthCompat` send those content types.

@@ -29,6 +29,20 @@ typedef NS_ENUM(NSInteger, IDroidAuthFileHint) {
   IDroidAuthFileHintPhoneCredential = 2,
 };
 
+// The English text is the key; <language>.lproj/Localizable.strings holds the translations.
+static NSString *IDroidText(NSString *english) {
+  return [NSBundle.mainBundle localizedStringForKey:english value:nil table:nil];
+}
+
+static NSString *IDroidUnreachableText(NSString *service) {
+  return [NSString stringWithFormat:@"%@\n%@", [NSString stringWithFormat:IDroidText(@"Can't reach %@"), service],
+                                    IDroidText(@"If you just installed iAuth, restart iDroid.")];
+}
+
+static NSString *IDroidNotRunningText(NSString *service) {
+  return [NSString stringWithFormat:IDroidText(@"Make sure %@ is running."), service];
+}
+
 // The bootstrap's temporary directory: /var/jb/tmp, or the one in RootHide's root.
 static NSString *IDroidBootstrapTmp(void) {
   static NSString *path = nil;
@@ -37,10 +51,6 @@ static NSString *IDroidBootstrapTmp(void) {
     path = @(idroid_jbpath("/tmp"));
   });
   return path;
-}
-
-static NSString *IDroidText(NSString *chinese, NSString *english) {
-  return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english;
 }
 
 static UILabel *IDroidMakeLabel(NSString *text, UIFont *font, UIColor *color) {
@@ -58,6 +68,8 @@ static UIButton *IDroidMakeButton(NSString *title, UIColor *color) {
   [button setTitle:title forState:UIControlStateNormal];
   [button setTitleColor:color forState:UIControlStateNormal];
   button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+  button.titleLabel.adjustsFontSizeToFitWidth = YES;
+  button.titleLabel.minimumScaleFactor = 0.6;
   button.layer.cornerRadius = 12;
   button.layer.borderWidth = 1;
   button.layer.borderColor = color.CGColor;
@@ -138,9 +150,9 @@ static IDroidAuthFileHint IDroidClassifyFile(NSString *path, unsigned long long 
 static NSString *IDroidHintLabel(IDroidAuthFileHint hint) {
   switch (hint) {
     case IDroidAuthFileHintMacFPAuth:
-      return @"Mac 授权 (.fpauth)";
+      return IDroidText(@"Mac authorization (.fpauth)");
     case IDroidAuthFileHintPhoneCredential:
-      return @"iPhone 密钥 (16 B)";
+      return IDroidText(@"iPhone key (16 bytes)");
     default:
       return nil;
   }
@@ -224,18 +236,18 @@ static NSArray<IDroidBrowseLocation *> *IDroidDiscoverLocations(void) {
 
   NSString *localStorage = IDroidFindLocalStoragePath();
   if (localStorage.length) {
-    addLocation(@"我的 iPhone", @"“文件” App 本地目录 / Safari 下载", localStorage, @"iphone", NO, NO);
+    addLocation(IDroidText(@"On My iPhone"), IDroidText(@"Files app and Safari downloads"), localStorage, @"iphone", NO, NO);
   }
 
   NSString *appDocs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-  addLocation(@"iAuth 文稿", @"“文件” App → 我的 iPhone → iAuth", appDocs, @"folder.badge.person.crop", YES, NO);
-  addLocation(@"iDroid 共享目录", @"/var/mobile/Media/iDroidShare", @"/private/var/mobile/Media/iDroidShare",
+  addLocation(IDroidText(@"iAuth Documents"), IDroidText(@"Files app → On My iPhone → iAuth"), appDocs, @"folder.badge.person.crop", YES, NO);
+  addLocation(IDroidText(@"iDroid Shared Folder"), @"/var/mobile/Media/iDroidShare", @"/private/var/mobile/Media/iDroidShare",
               @"arrow.left.arrow.right.square", NO, NO);
-  addLocation(@"下载", @"/var/mobile/Downloads", @"/private/var/mobile/Downloads", @"arrow.down.circle", NO, NO);
-  addLocation(@"个人文稿", @"/var/mobile/Documents", @"/private/var/mobile/Documents", @"doc.on.doc", NO, NO);
+  addLocation(IDroidText(@"Downloads"), @"/var/mobile/Downloads", @"/private/var/mobile/Downloads", @"arrow.down.circle", NO, NO);
+  addLocation(IDroidText(@"Documents"), @"/var/mobile/Documents", @"/private/var/mobile/Documents", @"doc.on.doc", NO, NO);
   NSString *jbTmp = IDroidBootstrapTmp();
-  addLocation(@"越狱环境临时目录", jbTmp, jbTmp, @"terminal", NO, YES);
-  addLocation(@"系统临时目录 (/tmp)", @"/private/tmp", @"/private/tmp", @"folder", NO, YES);
+  addLocation(IDroidText(@"Temporary Files"), jbTmp, jbTmp, @"terminal", NO, YES);
+  addLocation(IDroidText(@"System Temporary Files"), @"/private/tmp", @"/private/tmp", @"folder", NO, YES);
 
   return locations;
 }
@@ -442,9 +454,9 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   (void)tableView;
   (void)section;
   if (self.entries.count == 0) {
-    return @"此目录暂无文件。\n可将 .fpauth 或 16 字节密钥复制到“文件 → 我的 iPhone”或“我的 iPhone → iAuth”后再刷新。";
+    return IDroidText(@"No files here. In the Files app, copy a .fpauth file or a 16-byte key to On My iPhone or its iAuth folder, then refresh.");
   }
-  return @"点击文件即可导入（支持 .fpauth 与 16 字节 iPhone 密钥）。";
+  return IDroidText(@"Tap a file to import it (.fpauth or a 16-byte iPhone key).");
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -457,7 +469,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   cell.textLabel.text = entry.name;
   cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
   if (entry.isDirectory) {
-    cell.detailTextLabel.text = @"文件夹";
+    cell.detailTextLabel.text = IDroidText(@"Folder");
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
     cell.imageView.tintColor = [UIColor systemBlueColor];
@@ -512,7 +524,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 - (instancetype)initWithPickHandler:(IDroidFilePickHandler)pickHandler {
   self = [super initWithStyle:UITableViewStyleInsetGrouped];
   if (self) {
-    self.title = @"选择授权文件";
+    self.title = IDroidText(@"Choose Authorization File");
     self.pickHandler = pickHandler;
     self.locations = @[];
     self.candidates = @[];
@@ -523,7 +535,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 - (void)viewDidLoad {
   [super viewDidLoad];
   self.navigationItem.leftBarButtonItem =
-      [[UIBarButtonItem alloc] initWithTitle:@"取消"
+      [[UIBarButtonItem alloc] initWithTitle:IDroidText(@"Cancel")
                                        style:UIBarButtonItemStylePlain
                                       target:self
                                       action:@selector(cancelTapped)];
@@ -574,15 +586,15 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
   (void)tableView;
-  if (section == 0) return @"已发现的授权文件";
-  if (section == 1) return @"浏览本地目录";
-  return @"其他方式";
+  if (section == 0) return IDroidText(@"Authorization Files Found");
+  if (section == 1) return IDroidText(@"Browse Folders");
+  return IDroidText(@"Other Options");
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 0 && self.candidates.count == 0) {
-    return @"可将 authorization.fpauth 或 16 字节密钥放到“文件 → 我的 iPhone”或“我的 iPhone → iAuth”，也可以在“文件” App 中直接点击 .fpauth 用 iAuth 打开。";
+    return IDroidText(@"In the Files app, put authorization.fpauth or a 16-byte key in On My iPhone or its iAuth folder. You can also tap a .fpauth file there to open it with iAuth.");
   }
   return nil;
 }
@@ -594,7 +606,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
     if (!cell) {
       cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kEmptyId];
     }
-    cell.textLabel.text = self.scanning ? @"正在扫描本地授权文件…" : @"暂未自动发现 .fpauth / 16 字节密钥";
+    cell.textLabel.text = self.scanning ? IDroidText(@"Looking for authorization files…") : IDroidText(@"No .fpauth file or 16-byte key found");
     cell.textLabel.textColor = [UIColor secondaryLabelColor];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -612,7 +624,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 
   if (indexPath.section == 0) {
     IDroidFileEntry *entry = self.candidates[(NSUInteger)indexPath.row];
-    NSString *badge = IDroidHintLabel(entry.hint) ?: @"授权文件";
+    NSString *badge = IDroidHintLabel(entry.hint) ?: @"";
     cell.textLabel.text = entry.name;
     cell.detailTextLabel.text =
         [NSString stringWithFormat:@"%@ · %@ · %@", entry.locationLabel, badge, IDroidFormatByteCount(entry.fileSize)];
@@ -634,8 +646,9 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
     return cell;
   }
 
-  cell.textLabel.text = @"手动输入文件路径…";
-  cell.detailTextLabel.text = @"例如 /var/mobile/Downloads/authorization.fpauth";
+  cell.textLabel.text = IDroidText(@"Enter File Path");
+  cell.detailTextLabel.text = [NSString stringWithFormat:IDroidText(@"For example: %@"),
+                                                         @"/var/mobile/Downloads/authorization.fpauth"];
   cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
   cell.imageView.image = [UIImage systemImageNamed:@"pencil.and.ellipsis.rectangle"];
   cell.imageView.tintColor = [UIColor systemBlueColor];
@@ -672,8 +685,8 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 
 - (void)promptManualPath {
   UIAlertController *alert =
-      [UIAlertController alertControllerWithTitle:@"输入文件路径"
-                                          message:@"请输入本机 .fpauth 或 16 字节密钥文件的绝对路径。"
+      [UIAlertController alertControllerWithTitle:IDroidText(@"Enter File Path")
+                                          message:IDroidText(@"Enter the full path of a .fpauth file or a 16-byte key on this device.")
                                    preferredStyle:UIAlertControllerStyleAlert];
   [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
     textField.placeholder = @"/var/mobile/Downloads/authorization.fpauth";
@@ -681,10 +694,10 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
     textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     textField.clearButtonMode = UITextFieldViewModeWhileEditing;
   }];
-  [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
   __weak typeof(self) weakSelf = self;
   __weak UIAlertController *weakAlert = alert;
-  [alert addAction:[UIAlertAction actionWithTitle:@"导入"
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Import")
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
                                             (void)action;
@@ -780,7 +793,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   statusCard.layer.cornerRadius = 14;
   statusCard.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(16, 16, 16, 16);
 
-  self.statusLabel = IDroidMakeLabel(@"正在检查授权状态…", [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
+  self.statusLabel = IDroidMakeLabel(IDroidText(@"Checking authorization…"), [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
                                      [UIColor labelColor]);
   self.detailLabel = IDroidMakeLabel(@" ", [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
                                      [UIColor secondaryLabelColor]);
@@ -798,7 +811,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   ]];
   [stack addArrangedSubview:statusCard];
 
-  self.chooseButton = IDroidMakeButton(@"选择授权文件…", [UIColor systemBlueColor]);
+  self.chooseButton = IDroidMakeButton(IDroidText(@"Choose Authorization File"), [UIColor systemBlueColor]);
   [self.chooseButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
   self.chooseButton.backgroundColor = [UIColor systemBlueColor];
   self.chooseButton.layer.borderWidth = 0;
@@ -806,9 +819,9 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   [self.chooseButton.heightAnchor constraintEqualToConstant:48].active = YES;
   [stack addArrangedSubview:self.chooseButton];
 
-  self.refreshButton = IDroidMakeButton(@"刷新状态", [UIColor systemBlueColor]);
+  self.refreshButton = IDroidMakeButton(IDroidText(@"Refresh"), [UIColor systemBlueColor]);
   [self.refreshButton addTarget:self action:@selector(refreshTapped) forControlEvents:UIControlEventTouchUpInside];
-  self.eraseButton = IDroidMakeButton(@"清除授权", [UIColor systemRedColor]);
+  self.eraseButton = IDroidMakeButton(IDroidText(@"Erase Authorization"), [UIColor systemRedColor]);
   [self.eraseButton addTarget:self action:@selector(eraseTapped) forControlEvents:UIControlEventTouchUpInside];
   [self.refreshButton.heightAnchor constraintEqualToConstant:44].active = YES;
   [self.eraseButton.heightAnchor constraintEqualToConstant:44].active = YES;
@@ -819,34 +832,34 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   buttonRow.translatesAutoresizingMaskIntoConstraints = NO;
   [stack addArrangedSubview:buttonRow];
 
-  [stack addArrangedSubview:IDroidMakeLabel(IDroidText(@"仅限 iPhone 的 App", @"iPhone-only apps"),
+  [stack addArrangedSubview:IDroidMakeLabel(IDroidText(@"iPhone-only apps"),
                                             [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
                                             [UIColor labelColor])];
   self.storeStatusLabel = IDroidMakeLabel(@" ", [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
                                           [UIColor secondaryLabelColor]);
   [stack addArrangedSubview:self.storeStatusLabel];
-  self.storeSignInButton = IDroidMakeButton(IDroidText(@"登录以下载…", @"Sign In to Download…"), [UIColor systemBlueColor]);
+  self.storeSignInButton = IDroidMakeButton(IDroidText(@"Sign In to Download…"), [UIColor systemBlueColor]);
   [self.storeSignInButton addTarget:self
                              action:@selector(storeSignInTapped)
                    forControlEvents:UIControlEventTouchUpInside];
   [self.storeSignInButton.heightAnchor constraintEqualToConstant:44].active = YES;
   [stack addArrangedSubview:self.storeSignInButton];
 
-  UILabel *helpTitle = IDroidMakeLabel(@"如何准备授权", [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
+  UILabel *helpTitle = IDroidMakeLabel(IDroidText(@"How to Get an Authorization"), [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
                                        [UIColor labelColor]);
   [stack addArrangedSubview:helpTitle];
 
-  NSString *help =
-      @"需要与下载 App 相同的 Apple Account。\n\n"
-      @"Mac 授权：在 Apple 芯片 Mac 上登录同一 Apple Account 并安装过至少一个 iPhone/iPad App，"
-      @"使用 iOSStore 的 ipadownload-fpauth 或 ipatool-rs fairplay-export-auth 导出 .fpauth 文件。\n\n"
-      @"iPhone 密钥：在已越狱 iPhone 上用 ipadecrypt 生成 16 字节 credential 文件。\n\n"
-      @"将文件放到“文件 → 我的 iPhone”或“我的 iPhone → iAuth”后，点击“选择授权文件”导入（或在“文件”中直接用 iAuth 打开 .fpauth），然后回到 App Store 重新下载要安装的加密 App。";
+  NSString *help = [@[
+    IDroidText(@"Use the same Apple Account that you download apps with."),
+    IDroidText(@"Mac authorization: on a Mac with Apple silicon, sign in to that account and install at least one iPhone or iPad app. Then export a .fpauth file with iOSStore's ipadownload-fpauth or with ipatool-rs fairplay-export-auth."),
+    IDroidText(@"iPhone key: on a jailbroken iPhone, create the 16-byte credential file with ipadecrypt."),
+    IDroidText(@"Put the file in On My iPhone or its iAuth folder, import it here, then download the app again in the App Store."),
+  ] componentsJoinedByString:@"\n\n"];
   UILabel *helpLabel = IDroidMakeLabel(help, [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
                                        [UIColor secondaryLabelColor]);
   [stack addArrangedSubview:helpLabel];
 
-  UIButton *docsButton = IDroidMakeButton(@"查看使用说明", [UIColor systemBlueColor]);
+  UIButton *docsButton = IDroidMakeButton(IDroidText(@"View Instructions"), [UIColor systemBlueColor]);
   [docsButton addTarget:self action:@selector(openDocs) forControlEvents:UIControlEventTouchUpInside];
   [docsButton.heightAnchor constraintEqualToConstant:44].active = YES;
   [stack addArrangedSubview:docsButton];
@@ -960,41 +973,37 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               typeof(self) self = weakSelf;
               if (!self) return;
               if (status != 200 || !json) {
-                self.storeStatusLabel.text = IDroidText(@"无法连接 idroid-anisetted。若刚安装本包，请先重启 iDroid。",
-                                                        @"Can't reach idroid-anisetted. If you just installed iAuth, restart iDroid.");
+                self.storeStatusLabel.text = IDroidUnreachableText(@"idroid-anisetted");
               } else if ([json[@"authenticated"] boolValue]) {
-                self.storeStatusLabel.text = IDroidText(@"已登录。如果 App Store 仍提示不兼容，请重新登录。",
-                                                        @"Signed in. If the App Store still says an app is not compatible, sign in again.");
+                self.storeStatusLabel.text = IDroidText(@"Signed in. If the App Store still says an app is not compatible, sign in again.");
               } else {
-                self.storeStatusLabel.text = IDroidText(@"未登录。App Store 会对未向 Mac 提供的 App 提示不兼容。",
-                                                        @"Not signed in. The App Store will say “App Not Compatible” for apps that aren't offered on Macs.");
+                self.storeStatusLabel.text = IDroidText(@"Not signed in. The App Store will say “App Not Compatible” for apps that aren't offered on Macs.");
               }
             }];
 }
 
 - (void)storeSignInTapped {
   UIAlertController *alert = [UIAlertController
-      alertControllerWithTitle:IDroidText(@"登录 Apple 账户", @"Sign In to Apple Account")
-                       message:IDroidText(@"请使用 App Store 中登录的账户。密码只发送给 Apple，不会保存。",
-                                          @"Use the account you use in the App Store. The password goes to Apple only and is not saved.")
+      alertControllerWithTitle:IDroidText(@"Sign In to Apple Account")
+                       message:IDroidText(@"Use the account you use in the App Store. The password goes to Apple only and is not saved.")
                 preferredStyle:UIAlertControllerStyleAlert];
   [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-    textField.placeholder = IDroidText(@"电子邮件或电话号码", @"Email or Phone Number");
+    textField.placeholder = IDroidText(@"Email or Phone Number");
     textField.keyboardType = UIKeyboardTypeEmailAddress;
     textField.autocorrectionType = UITextAutocorrectionTypeNo;
     textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
   }];
   [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-    textField.placeholder = IDroidText(@"密码", @"Password");
+    textField.placeholder = IDroidText(@"Password");
     textField.secureTextEntry = YES;
   }];
-  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"取消", @"Cancel")
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Cancel")
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
   __weak typeof(self) weakSelf = self;
   __weak UIAlertController *weakAlert = alert;
   [alert addAction:[UIAlertAction
-                       actionWithTitle:IDroidText(@"登录", @"Sign In")
+                       actionWithTitle:IDroidText(@"Sign In")
                                  style:UIAlertActionStyleDefault
                                handler:^(UIAlertAction *action) {
                                  (void)action;
@@ -1011,11 +1020,9 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 
 - (void)promptStoreCodeForAccount:(NSString *)account password:(NSString *)password retry:(BOOL)retry {
   NSString *message =
-      retry ? IDroidText(@"Apple 没有接受这个验证码或密码。请重新输入验证码，或取消后重新登录。",
-                         @"Apple didn't accept the code or the password. Enter the code again, or cancel and start over.")
-            : IDroidText(@"请输入 Apple 发送到你其他设备的验证码。如果没有收到，请取消并检查密码。",
-                         @"Enter the code Apple sent to your other devices. If none arrives, cancel and check the password.");
-  UIAlertController *alert = [UIAlertController alertControllerWithTitle:IDroidText(@"双重认证", @"Two-Factor Authentication")
+      retry ? IDroidText(@"Apple didn't accept the code or the password. Enter the code again, or cancel and start over.")
+            : IDroidText(@"Enter the code Apple sent to your other devices. If none arrives, cancel and check the password.");
+  UIAlertController *alert = [UIAlertController alertControllerWithTitle:IDroidText(@"Two-Factor Authentication")
                                                                  message:message
                                                           preferredStyle:UIAlertControllerStyleAlert];
   [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
@@ -1023,13 +1030,13 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
     textField.keyboardType = UIKeyboardTypeNumberPad;
     textField.textContentType = UITextContentTypeOneTimeCode;
   }];
-  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"取消", @"Cancel")
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Cancel")
                                             style:UIAlertActionStyleCancel
                                           handler:nil]];
   __weak typeof(self) weakSelf = self;
   __weak UIAlertController *weakAlert = alert;
   [alert addAction:[UIAlertAction
-                       actionWithTitle:IDroidText(@"继续", @"Continue")
+                       actionWithTitle:IDroidText(@"Continue")
                                  style:UIAlertActionStyleDefault
                                handler:^(UIAlertAction *action) {
                                  (void)action;
@@ -1052,7 +1059,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
   if (!body) return;
   self.busy = YES;
-  self.storeStatusLabel.text = IDroidText(@"正在登录…", @"Signing in…");
+  self.storeStatusLabel.text = IDroidText(@"Signing in…");
   __weak typeof(self) weakSelf = self;
   [self requestService:kIDroidStoreService
                 method:@"POST"
@@ -1066,8 +1073,8 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               self.busy = NO;
               [self refreshStoreStatus];
               if (status == 200) {
-                [self alertTitle:IDroidText(@"已登录", @"Signed In")
-                         message:IDroidText(@"请回到 App Store 重新下载。", @"Go back to the App Store and download the app again.")
+                [self alertTitle:IDroidText(@"Signed In")
+                         message:IDroidText(@"Go back to the App Store and download the app again.")
                             then:^{ [self runPendingActionIfReady]; }];
                 return;
               }
@@ -1078,9 +1085,8 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               NSString *reason = [json[@"error"] isKindOfClass:[NSString class]]
                                      ? json[@"error"]
                                      : (error.localizedDescription
-                                            ?: IDroidText(@"请确认 idroid-anisetted 正在运行。",
-                                                          @"Make sure idroid-anisetted is running."));
-              [self alertTitle:IDroidText(@"登录失败", @"Sign-In Failed")
+                                            ?: IDroidNotRunningText(@"idroid-anisetted"));
+              [self alertTitle:IDroidText(@"Sign-In Failed")
                        message:reason
                           then:^{ [self runPendingActionIfReady]; }];
             }];
@@ -1090,7 +1096,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   if (self.busy) return;
   [self refreshStoreStatus];
   self.busy = YES;
-  self.statusLabel.text = @"正在检查授权状态…";
+  self.statusLabel.text = IDroidText(@"Checking authorization…");
   __weak typeof(self) weakSelf = self;
   [self requestMethod:@"GET"
                   path:@"/v1/fairplay/status"
@@ -1102,9 +1108,10 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               self.busy = NO;
               if (error || status != 200 || !json) {
                 self.available = NO;
-                self.statusLabel.text = @"无法连接 idroid-fairplayd";
-                NSString *reason = error.localizedDescription ?: @"请确认已安装并重启 iDroid。";
-                self.detailLabel.text = [reason stringByAppendingString:@"\n若刚安装本包，请先重启 iDroid。"];
+                self.statusLabel.text = [NSString stringWithFormat:IDroidText(@"Can't reach %@"), @"idroid-fairplayd"];
+                NSString *hint = IDroidText(@"If you just installed iAuth, restart iDroid.");
+                NSString *reason = error.localizedDescription;
+                self.detailLabel.text = reason ? [NSString stringWithFormat:@"%@\n%@", reason, hint] : hint;
                 [self updateControls];
                 [self runPendingActionIfReady];
                 return;
@@ -1113,14 +1120,14 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               NSInteger credentials = [json[@"credentials"] integerValue];
               BOOL available = [json[@"available"] boolValue];
               self.available = available;
-              self.statusLabel.text = available ? @"授权已导入" : @"尚未导入授权";
+              self.statusLabel.text = available ? IDroidText(@"Authorization imported") : IDroidText(@"No authorization imported");
               NSMutableArray<NSString *> *parts = [NSMutableArray array];
-              if (authorization) [parts addObject:@"Mac 授权（.fpauth）"];
-              if (credentials > 0) [parts addObject:[NSString stringWithFormat:@"iPhone 密钥 × %ld", (long)credentials]];
-              if (parts.count == 0) [parts addObject:@"请选择 .fpauth 或 16 字节 credential 文件。"];
+              if (authorization) [parts addObject:IDroidText(@"Mac authorization (.fpauth)")];
+              if (credentials > 0) [parts addObject:[NSString stringWithFormat:IDroidText(@"iPhone keys: %ld"), (long)credentials]];
+              if (parts.count == 0) [parts addObject:IDroidText(@"Choose a .fpauth file or a 16-byte key.")];
               if ([json[@"authorization_error"] isKindOfClass:[NSString class]] &&
                   [(NSString *)json[@"authorization_error"] length] > 0) {
-                [parts addObject:[NSString stringWithFormat:@"授权文件无效：%@", json[@"authorization_error"]]];
+                [parts addObject:[NSString stringWithFormat:IDroidText(@"Invalid authorization file: %@"), json[@"authorization_error"]]];
               }
               self.detailLabel.text = [parts componentsJoinedByString:@"\n"];
               [self updateControls];
@@ -1176,13 +1183,13 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   if (!url.isFileURL || stat(url.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
     if (scoped) [url stopAccessingSecurityScopedResource];
     [self cleanupTempCopyIfOwned:url];
-    [self alertTitle:@"无法读取文件" message:@"目标不存在或不是普通文件。"];
+    [self alertTitle:IDroidText(@"Can't Read File") message:IDroidText(@"The file doesn't exist or isn't a regular file.")];
     return;
   }
   if ((unsigned long long)st.st_size > kIDroidMaxImportBytes) {
     if (scoped) [url stopAccessingSecurityScopedResource];
     [self cleanupTempCopyIfOwned:url];
-    [self alertTitle:@"文件太大" message:@"授权文件不能超过 16 MB。"];
+    [self alertTitle:IDroidText(@"File Too Large") message:IDroidText(@"Authorization files can't be larger than 16 MB.")];
     return;
   }
   NSError *readError = nil;
@@ -1190,11 +1197,11 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   if (scoped) [url stopAccessingSecurityScopedResource];
   [self cleanupTempCopyIfOwned:url];
   if (!data.length) {
-    [self alertTitle:@"无法读取文件" message:readError.localizedDescription ?: @"请选择一个可读的授权文件。"];
+    [self alertTitle:IDroidText(@"Can't Read File") message:readError.localizedDescription ?: IDroidText(@"The file is empty or can't be read.")];
     return;
   }
   if (data.length > kIDroidMaxImportBytes) {
-    [self alertTitle:@"文件太大" message:@"授权文件不能超过 16 MB。"];
+    [self alertTitle:IDroidText(@"File Too Large") message:IDroidText(@"Authorization files can't be larger than 16 MB.")];
     return;
   }
   [self performImportData:data];
@@ -1203,7 +1210,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 - (void)performImportData:(NSData *)data {
   if (self.busy) return;
   self.busy = YES;
-  self.statusLabel.text = @"正在导入授权…";
+  self.statusLabel.text = IDroidText(@"Importing authorization…");
   __weak typeof(self) weakSelf = self;
   [self requestMethod:@"POST"
                   path:@"/v1/fairplay/import?replace=1"
@@ -1215,26 +1222,26 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               self.busy = NO;
               if (status == 200 && [json[@"ok"] boolValue]) {
                 NSString *kind = [json[@"kind"] isKindOfClass:[NSString class]] ? json[@"kind"] : @"";
-                NSString *message = [kind isEqualToString:@"credential"] ? @"已导入 iPhone 密钥。"
-                                                                           : @"已导入 Mac 授权（.fpauth）。";
-                [self alertTitle:@"导入成功" message:message then:^{ [self refreshStatus]; }];
+                NSString *message = [kind isEqualToString:@"credential"] ? IDroidText(@"iPhone key (16 bytes)")
+                                                                           : IDroidText(@"Mac authorization (.fpauth)");
+                [self alertTitle:IDroidText(@"Authorization imported") message:message then:^{ [self refreshStatus]; }];
               } else {
                 NSString *reason = [json[@"error"] isKindOfClass:[NSString class]]
                                        ? json[@"error"]
-                                       : (error.localizedDescription ?: @"请确认 idroid-fairplayd 正在运行。");
-                [self alertTitle:@"导入失败" message:reason then:^{ [self refreshStatus]; }];
+                                       : (error.localizedDescription ?: IDroidNotRunningText(@"idroid-fairplayd"));
+                [self alertTitle:IDroidText(@"Import Failed") message:reason then:^{ [self refreshStatus]; }];
               }
             }];
 }
 
 - (void)eraseTapped {
   UIAlertController *alert =
-      [UIAlertController alertControllerWithTitle:@"清除 FairPlay 授权？"
-                                          message:@"将删除本机保存的 .fpauth / iPhone 密钥，并清空已解密的临时 IPA。之后需要重新导入。"
+      [UIAlertController alertControllerWithTitle:IDroidText(@"Erase FairPlay authorization?")
+                                          message:IDroidText(@"This deletes the saved .fpauth file and iPhone keys and clears decrypted temporary apps. You'll need to import them again.")
                                    preferredStyle:UIAlertControllerStyleAlert];
-  [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
   __weak typeof(self) weakSelf = self;
-  [alert addAction:[UIAlertAction actionWithTitle:@"清除"
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"Erase")
                                             style:UIAlertActionStyleDestructive
                                           handler:^(UIAlertAction *action) {
                                             (void)action;
@@ -1257,12 +1264,12 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
               if (!self) return;
               self.busy = NO;
               if (status == 200) {
-                [self alertTitle:@"已清除授权" message:@"重新导入授权后才能解密新的 App。" then:^{ [self refreshStatus]; }];
+                [self alertTitle:IDroidText(@"Authorization Erased") message:IDroidText(@"Import an authorization again before you download new apps.") then:^{ [self refreshStatus]; }];
               } else {
                 NSString *reason = [json[@"error"] isKindOfClass:[NSString class]]
                                        ? json[@"error"]
-                                       : (error.localizedDescription ?: @"请确认 idroid-fairplayd 正在运行。");
-                [self alertTitle:@"清除失败" message:reason then:^{ [self refreshStatus]; }];
+                                       : (error.localizedDescription ?: IDroidNotRunningText(@"idroid-fairplayd"));
+                [self alertTitle:IDroidText(@"Erase Failed") message:reason then:^{ [self refreshStatus]; }];
               }
             }];
 }
@@ -1280,7 +1287,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                  message:message
                                                           preferredStyle:UIAlertControllerStyleAlert];
-  [alert addAction:[UIAlertAction actionWithTitle:@"好"
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"OK")
                                             style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
                                             (void)action;
