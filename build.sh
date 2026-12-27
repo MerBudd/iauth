@@ -134,7 +134,8 @@ plutil -lint \
   "$STAGE/var/jb/Library/LaunchDaemons/dev.idroid.ext.nacd.plist" \
   "$STAGE/var/jb/Library/LaunchDaemons/dev.idroid.ext.fairplayd.plist" \
   "$STAGE/var/jb/usr/lib/TweakInject/AuthCompat.plist" \
-  "$APP/Info.plist"
+  "$APP/Info.plist" \
+  "$APP"/*.lproj/*.strings
 
 cp "$DIR/DEBIAN/control" "$CTRL/control"
 chmod 0644 "$CTRL/control"
