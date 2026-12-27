@@ -4461,7 +4461,11 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
     return true;
   };
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  // Counts from the last data to arrive: a large app may take longer than this, above all next to
+  // others. The daemon ends a download that takes an hour.
+  constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
+  int64_t deadline = monotonic_ms() + kStalledMs;
+  uint64_t arrived = 0;
   int shown = -1;  // percent last shown in the App Store
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
@@ -4515,6 +4519,10 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     const uint64_t total = parse_u64_obj(dict[@"source_total"]);
     if (total > 0) {
       const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      if (received != arrived) {
+        arrived = received;
+        deadline = monotonic_ms() + kStalledMs;
+      }
       const int percent = static_cast<int>(received * 100 / total);
       if (percent != shown) {
         shown = percent;
