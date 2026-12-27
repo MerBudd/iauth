@@ -55,6 +55,7 @@
 #include "core/plist.h"
 #include "core/strings.h"
 #include "core/zip.h"
+#include "daemon_accept.h"
 #include "fairplay/fairplay_api.h"
 #include "fairplay/fairplay_authorization.h"
 #include "fairplay/fairplay_credential.h"
@@ -1711,7 +1712,7 @@ int main(int argc, char** argv) {
         }
       }).detach();
       while (!g_stop.load()) {
-        int cfd = accept(srv, nullptr, nullptr);
+        int cfd = daemon_accept(srv);
         if (cfd < 0) {
           if (errno == EINTR) continue;
           usleep(50000);
