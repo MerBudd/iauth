@@ -36,6 +36,14 @@
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
 @end
 
+// Stands in for the IXAppInstallCoordinator that AppInstallObserver reads the bundle ID from.
+@interface IDroidProgressCoordinator : NSObject
+@property (nonatomic, copy) NSString* bundleID;
+@property (nonatomic, strong) NSUUID* uniqueIdentifier;
+@end
+@implementation IDroidProgressCoordinator
+@end
+
 @implementation IDroidNoRedirectDelegate
 - (void)URLSession:(NSURLSession*)session
               task:(NSURLSessionTask*)task
@@ -1842,6 +1850,27 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// Names like ICLOUD_UNSUPPORTED_DEVICE in the text of a refusal. Only these are logged: the rest of
+// the text may name the account.
+static NSString* refusal_codes(NSDictionary* body) {
+  static NSRegularExpression* re = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\w.@+-])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![\\w@+-]|\\.\\w)"
+                                                   options:0 error:nil];
+  });
+  NSMutableOrderedSet<NSString*>* codes = [NSMutableOrderedSet orderedSet];
+  for (id key in body) {
+    id value = body[key];
+    if (![value isKindOfClass:[NSString class]]) continue;
+    NSString* text = (NSString*)value;
+    for (NSTextCheckingResult* m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+      if (m.range.length <= 64 && codes.count < 4) [codes addObject:[text substringWithRange:m.range]];
+    }
+  }
+  return codes.count > 0 ? [codes.array componentsJoinedByString:@","] : @"none";
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -1868,18 +1897,22 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* codes = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        bkeys = join_key_names((NSDictionary*)pl);
+        if (httpSt >= 400) codes = refusal_codes((NSDictionary*)pl);
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s codes=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
-         mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
+         mmeErr.UTF8String ?: "none", codes.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
   }
   return ret;
@@ -2623,6 +2656,9 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
+// How long accountsd waits after the App Store's password check before it signs in as Configurator.
+constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
+
 // GET /v1/configurator/status, true only when the daemon answers that there is no session.
 static bool configurator_signed_out() {
   int st = 0;
@@ -2633,6 +2669,31 @@ static bool configurator_signed_out() {
   id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                               options:0 error:nil];
   return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+}
+
+// The App Store's password check just failed. When Apple only turned it away, accountsd is starting a
+// Configurator session with that password (schedule_configurator_bootstrap); wait for it. False if none
+// is on its way, as after a cancelled or wrong password.
+static bool wait_for_configurator_session() {
+  const int64_t start = monotonic_ms();
+  bool begun = false;
+  for (;;) {
+    int st = 0;
+    std::vector<uint8_t> resp;
+    if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
+      return false;
+    }
+    id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
+                                                options:0 error:nil];
+    if (![status isKindOfClass:[NSDictionary class]]) return false;
+    if ([status[@"authenticated"] boolValue]) return true;
+    const bool running = [status[@"authenticating"] boolValue];
+    if (begun && !running) return false;  // refused, or it needs a two-factor code
+    begun = begun || running;
+    const int64_t waited = monotonic_ms() - start;
+    if (waited > (begun ? 40000LL : kConfiguratorBootstrapDelayMs + 1500LL)) return false;
+    usleep(250000);
+  }
 }
 
 // The purchase went through, but for the Mac build of an app that also has an iPhone one. The reply's
@@ -2698,7 +2759,7 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
 
   NSData* bodyCopy = [jbody copy];
   NSString* dsidCopy = [dsidStr copy];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kConfiguratorBootstrapDelayMs * NSEC_PER_MSEC),
                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       int sst = 0;
@@ -2923,7 +2984,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
           NSString* sfStrong = [sf copy];
           NSString* xtokStrong = [xtok copy];
           NSString* ckStrong = [cookieRaw copy];
-          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          // Acquires the app and answers the purchase with it; false, unanswered, if it can't be had.
+          __block bool sessionMissing = false;
+          bool (^acquire)() = ^bool() {
             @autoreleasepool {
               NSData* synthData = nil;
               NSDictionary* synthDict = nil;
@@ -2967,17 +3030,44 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 if (orig_purchase_proto_handle) {
                   orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
                 }
-                return;
+                return true;
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
+              sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
+              return false;
+            }
+          };
+          // With the original answer the App Store asks for the password. If Apple turns that away
+          // but a Configurator session comes out of it, finish the purchase here, not on a second tap.
+          void (^afterSignIn)(id) = ^(id urlAction) {
+            id failure = [urlAction respondsToSelector:sel_registerName("error")]
+                ? ((id (*)(id, SEL))objc_msgSend)(urlAction, sel_registerName("error")) : nil;
+            if (!failure || !sessionMissing) {
+              wrapped(urlAction);
+              return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+              @autoreleasepool {
+                if (wait_for_configurator_session()) {
+                  logf("Configurator session ready after the failed sign-in: finishing the purchase");
+                  if (acquire()) return;
+                }
+                wrapped(urlAction);
+              }
+            });
+          };
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+              if (acquire()) return;
               id answer = origDecoded;
               if (isIncompat && configurator_signed_out()) {
                 logf("Configurator session missing: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
               if (orig_purchase_proto_handle) {
-                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer, wrapped);
+                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer,
+                                           isSignInReq ? afterSignIn : wrapped);
               }
             }
           });
@@ -4267,6 +4357,89 @@ static NSString* dd_fairplay_take_prefetched(uint64_t itemId, NSString* sourceUR
 // Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
 // It returns when the file is ready to be served (or failed); appstored then downloads
 // that local file itself.
+// Download progress in the App Store.
+//
+// While idroid-fairplayd fetches an app, appstored has not started its own transfer, so the App
+// Store would show nothing. The way in is appstored's observer callback for install progress. It
+// places an app on the ring at 0.6 + 0.4 * progress (downloading is the first 0.6, installing the
+// rest) without a lower bound, so a negative progress lands in the download part. The ASDProgress
+// setters, which appstored calls next, tell ours by that sign and make it a download.
+constexpr double kRingDownload = 0.6;
+constexpr double kRingInstall = 0.4;
+static char kProgressMarkedKey;
+
+static void (*orig_asd_set_install_units)(id, SEL, long long) = nullptr;
+static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
+  if (units < 0) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    units = 0;
+  }
+  if (orig_asd_set_install_units) orig_asd_set_install_units(self, _cmd, units);
+}
+
+static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
+static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
+  constexpr long long kDownloading = 2, kInstalling = 4;
+  if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    phase = kDownloading;
+  }
+  if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
+}
+
+static void dd_show_download_progress(NSString* bid, double fraction) {
+  if (bid.length == 0 || !orig_asd_set_install_units || !orig_asd_set_phase) return;
+  static id observer = nil;
+  static dispatch_once_t once;
+  SEL sel = sel_registerName("coordinator:didUpdateProgress:forPhase:overallProgress:");
+  dispatch_once(&once, ^{
+    // The callback uses nothing of the observer itself, and init would register a second one.
+    Class cls = objc_getClass("AppInstallObserver");
+    if (cls && class_getInstanceMethod(cls, sel)) observer = [cls alloc];
+    logf("download progress %s", observer ? "on" : "unavailable");
+  });
+  if (!observer) return;
+  IDroidProgressCoordinator* coordinator = [[IDroidProgressCoordinator alloc] init];
+  coordinator.bundleID = bid;
+  coordinator.uniqueIdentifier = [NSUUID UUID];
+  // Short of the end, where the progress would no longer be negative.
+  const double shown = std::min(std::max(fraction, 0.0), 0.99) * kRingDownload;
+  const double value = (shown - kRingDownload) / kRingInstall;
+  constexpr unsigned long long kPhaseInstalling = 1;  // IXCoordinatorProgressPhaseInstalling
+  // appstored takes a percentage here.
+  ((void (*)(id, SEL, id, double, unsigned long long, double))objc_msgSend)(
+      observer, sel, coordinator, value * 100.0, kPhaseInstalling, 0.0);
+}
+
+// appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
+// ring back to zero, so it is not reported.
+static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
+
+static void dd_mute_local_transfer(uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase) return;  // nothing was shown instead
+  pthread_mutex_lock(&g_dd_mu);
+  if (!g_dd_local_sizes) g_dd_local_sizes = [NSMutableSet set];
+  [g_dd_local_sizes addObject:@(static_cast<long long>(size))];
+  pthread_mutex_unlock(&g_dd_mu);
+}
+
+typedef void (^AssetProgressBlock)(long started, long long received, long long total);
+static void (*orig_asset_set_progress)(id, SEL, id) = nullptr;
+static void hook_asset_set_progress(id self, SEL _cmd, id block) {
+  if (block && orig_asset_set_progress) {
+    AssetProgressBlock report = [(AssetProgressBlock)block copy];
+    AssetProgressBlock filtered = ^(long started, long long received, long long total) {
+      pthread_mutex_lock(&g_dd_mu);
+      bool local = [g_dd_local_sizes containsObject:@(total)];
+      pthread_mutex_unlock(&g_dd_mu);
+      if (!local) report(started, received, total);
+    };
+    orig_asset_set_progress(self, _cmd, filtered);
+    return;
+  }
+  if (orig_asset_set_progress) orig_asset_set_progress(self, _cmd, block);
+}
+
 static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
                                       uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
@@ -4289,6 +4462,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     return true;
   };
   const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  int shown = -1;  // percent last shown in the App Store
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
@@ -4320,7 +4494,12 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       dd_fairplay_track_asset(itemId, bid, assetId);
       if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
                                                         kFairplayPort, assetId];
-      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      const uint64_t size = parse_u64_obj(dict[@"bytes"]);
+      if (shown >= 0) {
+        dd_show_download_progress(bid, 1.0);
+        dd_mute_local_transfer(size);
+      }
+      if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
       if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue];
       return true;
@@ -4332,6 +4511,15 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
       return false;
+    }
+    const uint64_t total = parse_u64_obj(dict[@"source_total"]);
+    if (total > 0) {
+      const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      const int percent = static_cast<int>(received * 100 / total);
+      if (percent != shown) {
+        shown = percent;
+        dd_show_download_progress(bid, static_cast<double>(received) / static_cast<double>(total));
+      }
     }
     usleep(200000);
   }
@@ -5166,8 +5354,8 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
              errDom.UTF8String ?: "nil", errCode, errHttp, errDesc.UTF8String ?: "nil");
       }
       if (cfgAuthCopy.length > 0 && store_auth_was_throttled(error)) {
-        // The purchase fails, but the Configurator channel signs in elsewhere and may still be open.
-        // With a session there, the next tap on Get is served by the signin-2072-free fallback.
+        // The Configurator channel signs in elsewhere and may still be open. appstored waits for this
+        // session (wait_for_configurator_session) to finish the purchase that asked for the password.
         logf("StoreAuth throttled: starting the Configurator session with this sign-in");
         schedule_configurator_bootstrap(cfgAuthCopy, nil);
       }
@@ -6323,6 +6511,9 @@ void install_all_hooks() {
         added += hook_method("FailPurchaseTask", "main", false, (IMP)hook_fail_purchase_main, (IMP*)&orig_fail_purchase_main);
         added += hook_method("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main);
         added += hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main);
+        added += hook_method("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units);
+        added += hook_method("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase);
+        added += hook_method("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress);
         added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);
       }
       added += hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP*)&orig_shim_arrayForKey);
