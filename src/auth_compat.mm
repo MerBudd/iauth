@@ -4391,7 +4391,7 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
 
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
-static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+static void dd_prepare_app_download(id self) {
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -4515,7 +4515,67 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     }
     t_in_app_dl--;
   }
-  if (orig_app_dl_main) orig_app_dl_main(self, _cmd, handler);
+}
+
+// appstored starts and installs every app on one operation queue that runs a single task at a time.
+// Waiting there for idroid-fairplayd would hold up apps that are ready, so the queue gets an extra
+// slot for each waiting download, and the download itself starts in the regular one.
+static void dd_add_waiting_download(NSOperationQueue* queue, NSInteger change) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static NSInteger waiting = 0;
+  static NSInteger regular = 1;
+  pthread_mutex_lock(&mu);
+  if (waiting == 0) regular = queue.maxConcurrentOperationCount;
+  waiting += change;
+  queue.maxConcurrentOperationCount = regular + waiting;
+  pthread_mutex_unlock(&mu);
+}
+
+static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+  if (!orig_app_dl_main) return;
+  NSOperationQueue* queue = NSOperationQueue.currentQueue;
+  if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
+      queue.maxConcurrentOperationCount < 1) {
+    dd_prepare_app_download(self);
+    orig_app_dl_main(self, _cmd, handler);
+    return;
+  }
+  // With the prefetched ones, no more than the daemon takes at once (kMaxRunningJobs).
+  static dispatch_semaphore_t preparing = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(2); });
+
+  void (^finish)(NSError*) = [handler copy];
+  dd_add_waiting_download(queue, 1);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_semaphore_wait(preparing, DISPATCH_TIME_FOREVER);
+    dd_prepare_app_download(self);
+    dispatch_semaphore_signal(preparing);
+
+    __block bool started = false;
+    void (^download)() = ^{
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        dd_add_waiting_download(queue, -1);
+        finish(error);
+        dispatch_semaphore_signal(done);
+      });
+      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    };
+    NSBlockOperation* turn = [NSBlockOperation blockOperationWithBlock:^{
+      started = true;
+      download();
+    }];
+    if ([self isKindOfClass:[NSOperation class]]) {
+      turn.queuePriority = ((NSOperation*)self).queuePriority;
+      turn.qualityOfService = ((NSOperation*)self).qualityOfService;
+    }
+    // Cancelled before its turn: the task still has to finish.
+    turn.completionBlock = ^{
+      if (!started) download();
+    };
+    [queue addOperation:turn];
+  });
 }
 
 static void (*orig_app_inst_main)(id, SEL) = nullptr;
