@@ -2656,6 +2656,14 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
+// When the App Store's password sheet for a purchase was last answered.
+static std::atomic<int64_t> g_last_auth_done_ms{0};
+
+static bool store_password_just_entered() {
+  const int64_t at = g_last_auth_done_ms.load(std::memory_order_acquire);
+  return at > 0 && monotonic_ms() - at < 60000LL;
+}
+
 // How long accountsd waits after the App Store's password check before it signs in as Configurator.
 constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
 
@@ -2671,9 +2679,9 @@ static bool configurator_signed_out() {
   return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
 }
 
-// The App Store's password check just failed. When Apple only turned it away, accountsd is starting a
-// Configurator session with that password (schedule_configurator_bootstrap); wait for it. False if none
-// is on its way, as after a cancelled or wrong password.
+// The App Store just checked the password. If Apple accepted it, or only turned the check away, accountsd
+// is starting a Configurator session with it (schedule_configurator_bootstrap); wait for that. False if
+// none is on its way, as after a cancelled or wrong password.
 static bool wait_for_configurator_session() {
   const int64_t start = monotonic_ms();
   bool begun = false;
@@ -3060,6 +3068,13 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
           dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
               if (acquire()) return;
+              // Right after an accepted password the App Store repeats the purchase before the
+              // Configurator session is there. The first try went without it; try again with it.
+              if (!isSignInReq && sessionMissing && store_password_just_entered() &&
+                  wait_for_configurator_session()) {
+                logf("Configurator session ready after the sign-in: finishing the purchase");
+                if (acquire()) return;
+              }
               id answer = origDecoded;
               if (isIncompat && configurator_signed_out()) {
                 logf("Configurator session missing: pointing the dialog to the iAuth app");
@@ -3084,8 +3099,6 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
 }
 
 // appstored PerformPurchaseTask / FailPurchaseTask / PurchaseImportTask / AppInstallDownloadTask
-static std::atomic<int64_t> g_last_auth_done_ms{0};
-
 static NSString* pick_password_policy_action_id(id req, NSString* __autoreleasing* outTitle, bool* outHasAsn) {
   if (outTitle) *outTitle = nil;
   if (outHasAsn) *outHasAsn = false;
