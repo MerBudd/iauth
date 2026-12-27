@@ -2232,10 +2232,12 @@ static NSString* const kMacStoreUA =
 static NSString* const kMacStoreBuyUA =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 26.6; 25F84) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
-// MZBuy answers HTTP 500 when an app that has both a Mac and an iPhone build is got for the first time,
-// yet the account owns it from then on. The purchase is then repeated, as the download of an owned app.
+// MZBuy answers HTTP 500 when an app that has both a Mac and an iPhone build is got for the first time.
+// AMS takes no other answer in place of that one, so the hook gets the app through the Configurator,
+// has the purchase repeated as the download of an owned app, and answers the repeated one.
 static pthread_mutex_t g_redownload_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSNumber*, NSNumber*>* g_redownload_since = nil;  // item -> monotonic_ms
+static NSMutableDictionary<NSNumber*, NSDictionary*>* g_redownload_answer = nil;  // item -> what to answer
 
 // False when the item was already repeated a moment ago, so that a lasting error reaches the App Store.
 static bool begin_redownload(uint64_t item) {
@@ -2247,6 +2249,26 @@ static bool begin_redownload(uint64_t item) {
   if (fresh) g_redownload_since[@(item)] = @(now);
   pthread_mutex_unlock(&g_redownload_mu);
   return fresh;
+}
+
+static void set_redownload_answer(uint64_t item, NSDictionary* answer) {
+  pthread_mutex_lock(&g_redownload_mu);
+  if (!g_redownload_answer) g_redownload_answer = [NSMutableDictionary dictionary];
+  g_redownload_answer[@(item)] = answer;
+  g_redownload_since[@(item)] = @(monotonic_ms());
+  pthread_mutex_unlock(&g_redownload_mu);
+}
+
+static NSDictionary* take_redownload_answer(uint64_t item) {
+  pthread_mutex_lock(&g_redownload_mu);
+  NSDictionary* answer = g_redownload_answer[@(item)];
+  NSNumber* since = g_redownload_since[@(item)];
+  if (answer) {
+    [g_redownload_answer removeObjectForKey:@(item)];
+    [g_redownload_since removeObjectForKey:@(item)];
+  }
+  pthread_mutex_unlock(&g_redownload_mu);
+  return since && monotonic_ms() - since.longLongValue <= 30000LL ? answer : nil;
 }
 
 static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
@@ -2819,10 +2841,10 @@ static id ask_for_configurator_sign_in(id response) {
   bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
   NSMutableDictionary* pointer = [dialog mutableCopy];
   NSString* title = @"Sign In with iAuth";
-  NSString* body = @"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again.";
+  NSString* body = @"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again.";
   pointer[@"message"] = iauth_app_text(title) ?: (chinese ? @"需要在 iAuth 中登录" : title);
   pointer[@"explanation"] = iauth_app_text(body)
-      ?: (chinese ? @"此 App 未向 Mac 提供。请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载。" : body);
+      ?: (chinese ? @"请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载此 App。" : body);
   NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
   copy[@"dialog"] = pointer;
   return copy;
@@ -2872,6 +2894,53 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
       logf("Configurator bootstrap auth ok=%d http=%d", ok ? 1 : 0, st);
     }
   });
+}
+
+// Make the Configurator's reply the one appstored reads for this purchase, and keep its keys.
+static void adopt_configurator_reply(id task, NSData* data, NSDictionary* reply, uint64_t itemId, bool isBundle) {
+  if (task) {
+    objc_setAssociatedObject(task, &kSynthBuyAssocKey, @{@"data": data, @"obj": reply}, OBJC_ASSOCIATION_RETAIN);
+  }
+  NSArray* songs = [reply[@"songList"] isKindOfClass:[NSArray class]] ? (NSArray*)reply[@"songList"] : nil;
+  for (id song in songs) {
+    if (![song isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary* it0 = (NSDictionary*)song;
+    NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
+    NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+        ? md[@"softwareVersionBundleId"] : nil;
+    // A bundle's apps each have their own key; a single app is the one asked for.
+    uint64_t songItem = isBundle ? parse_u64_obj(it0[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]) : itemId;
+    NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
+    if (sinfBlobs.count > 0) {
+      dd_cache_sinf(songItem, bid, sinfBlobs[0]);
+      dd_cache_sinfs(songItem, bid, sinfBlobs);
+    }
+  }
+}
+
+// What to answer once the purchase that ended in a server error is repeated: the app, or, when only
+// the Configurator session is missing, the pointer to the iAuth app. nil if there is neither.
+static NSDictionary* answer_for_redownload(uint64_t itemId, uint64_t dsid, NSString* host, NSString* sf,
+                                           NSString* xtok, NSString* cookieRaw) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    NSData* data = nil;
+    NSDictionary* reply = nil;
+    NSString* err = nil;
+    if (request_configurator_acquire(itemId, 0, dsid, host, sf, xtok, cookieRaw, true, false,
+                                     &data, &reply, nullptr, &err)) {
+      return @{@"data": data, @"obj": reply};
+    }
+    logf("Configurator miss after a server error item=%llu err=%s",
+         static_cast<unsigned long long>(itemId), err.UTF8String ?: "unknown");
+    if (![err hasPrefix:@"HTTP 401"]) return nil;
+    if (attempt > 0 || !store_password_just_entered() || !wait_for_configurator_session()) break;
+  }
+  if (!configurator_signed_out()) return nil;
+  NSDictionary* dialog = @{@"message": @"", @"explanation": @"", @"defaultButton": @"ok", @"okButtonString": @"OK"};
+  id reply = ask_for_configurator_sign_in(@{
+    @"failureType": @"", @"customerMessage": @"", @"cancel-purchase-batch": @YES, @"dialog": dialog,
+  });
+  return @{@"obj": reply};
 }
 
 // Observe EVERY buyProduct / purchase protocol response (including intermediate retries/dialogs)
@@ -3048,12 +3117,41 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       SEL retrySel = sel_registerName("retryAction");
       if (itemId > 0 && isFreeOrRdl && [(id)actionClass respondsToSelector:retrySel] &&
           begin_redownload(itemId)) {
-        logf("PurchaseProtoResp server error on a free purchase item=%llu: repeating it as a redownload",
+        logf("PurchaseProtoResp server error on a free purchase item=%llu -> Configurator",
              static_cast<unsigned long long>(itemId));
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          wrapped(((id (*)(id, SEL))objc_msgSend)((id)actionClass, retrySel));
+        id selfStrong = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          @autoreleasepool {
+            NSDictionary* answer = answer_for_redownload(itemId, dsid, buyHost, sf, xtok, cookieRaw);
+            if (answer) {
+              set_redownload_answer(itemId, answer);
+              wrapped(((id (*)(id, SEL))objc_msgSend)((id)actionClass, retrySel));
+            } else if (orig_purchase_proto_handle) {
+              orig_purchase_proto_handle(selfStrong, _cmd, task, metrics, decodedObj, wrapped);
+            }
+          }
         });
+        return;
+      }
+    }
+
+    if (g_is_appstored && dd_is_buy_path(path) && [decodedObj isKindOfClass:[NSDictionary class]]) {
+      uint64_t itemId = 0;
+      dd_extract_buy_context_from_task(task, &itemId, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr);
+      NSDictionary* answer = itemId > 0 ? take_redownload_answer(itemId) : nil;
+      if (answer) {
+        NSDictionary* reply = answer[@"obj"];
+        NSData* data = answer[@"data"];
+        logf("PurchaseProtoResp repeated purchase item=%llu: answering with %s",
+             static_cast<unsigned long long>(itemId), data ? "the Configurator's reply" : "the way to sign in");
+        if (data) {
+          adopt_configurator_reply(task, data, reply, itemId, false);
+          dd_fairplay_prefetch(reply);
+        }
+        if (orig_purchase_proto_handle) {
+          orig_purchase_proto_handle(self, _cmd, task, metrics, reply, wrapped);
+        }
         return;
       }
     }
@@ -3121,27 +3219,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                                                 &synthData, &synthDict, &cfgErr);
               }
               if (acquired && synthData.length > 0 && synthDict.count > 0) {
-                NSDictionary* bundle = @{@"data": synthData, @"obj": synthDict};
-                if (taskStrong) {
-                  objc_setAssociatedObject(taskStrong, &kSynthBuyAssocKey, bundle, OBJC_ASSOCIATION_RETAIN);
-                }
+                adopt_configurator_reply(taskStrong, synthData, synthDict, itemId, bundleItems.count > 0);
                 NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
                     ? (NSArray*)synthDict[@"songList"] : nil;
-                for (id song in songs) {
-                  if (![song isKindOfClass:[NSDictionary class]]) continue;
-                  NSDictionary* it0 = (NSDictionary*)song;
-                  NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
-                  NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
-                      ? md[@"softwareVersionBundleId"] : nil;
-                  // A bundle's apps each have their own key; a single app is the one asked for.
-                  uint64_t songItem = bundleItems.count > 0
-                      ? parse_u64_obj(it0[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]) : itemId;
-                  NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
-                  if (sinfBlobs.count > 0) {
-                    dd_cache_sinf(songItem, bid, sinfBlobs[0]);
-                    dd_cache_sinfs(songItem, bid, sinfBlobs);
-                  }
-                }
                 logf("Configurator buyProduct fallback OK (%s) item=%llu songs=%lu bytes=%lu",
                      reasonTag, static_cast<unsigned long long>(itemId),
                      static_cast<unsigned long>(songs.count),

@@ -73,4 +73,4 @@
 "Erase Failed" = "मिटाया नहीं जा सका";
 "OK" = "ठीक";
 "Sign In with iAuth" = "iAuth से साइन इन करें";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "यह ऐप Mac पर उपलब्ध नहीं है। iAuth ऐप खोलें, “केवल iPhone वाले ऐप” में साइन इन करें, फिर इसे दोबारा डाउनलोड करें।";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "iAuth ऐप खोलें, “केवल iPhone वाले ऐप” में साइन इन करें, फिर इस ऐप को दोबारा डाउनलोड करें।";

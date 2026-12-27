@@ -73,4 +73,4 @@
 "Erase Failed" = "Error al borrar";
 "OK" = "Aceptar";
 "Sign In with iAuth" = "Inicia sesión con iAuth";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "Esta app no se ofrece en Mac. Abre la app iAuth, inicia sesión en “Apps solo para iPhone” y descárgala de nuevo.";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "Abre la app iAuth, inicia sesión en “Apps solo para iPhone” y descarga esta app de nuevo.";
