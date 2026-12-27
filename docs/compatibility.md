@@ -78,6 +78,9 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   `appstored` still performs its normal local download and `installd` install. Both the normal `dp=0` source URL
   and the Configurator `dp>0` asset path are handled. The old path is left byte-for-byte unchanged when no
   authorization is imported, when it does not match this IPA, or when decryption fails.
+- That work already starts when `buyProduct` answers, for up to two apps at a time: `appstored` gets to an app only
+  about ten seconds after its purchase, and one app after another. The `AppInstallDownloadTask` then picks up the
+  running or finished job, or starts its own if that one failed, expired or is older than ten minutes.
 - The decrypted IPA is private (`0600` in a `0700` work directory), removed after 30 minutes idle, and cleared
   by `POST /v1/fairplay/erase` (or the CLI `erase`). Keys are never written to logs. `idroid-fairplayd` only
   handles the user's own licensed apps; it performs no payment/entitlement bypass.
