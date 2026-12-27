@@ -34,6 +34,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
@@ -330,6 +331,8 @@ struct Job {
   std::string error;
   std::string path;
   uint64_t size = 0;
+  uint64_t source_received = 0;  // of the encrypted IPA, while it downloads
+  uint64_t source_total = 0;     // 0 until known
   uint64_t encrypted_images = 0;
   uint64_t decrypted_pages = 0;
   bool plaintext_verified = false;
@@ -437,6 +440,8 @@ NSDictionary* job_status_json(const Job& j) {
   else
     d[@"error"] = [NSNull null];
   d[@"bytes"] = @(j.size);
+  d[@"source_received"] = @(j.source_received);
+  d[@"source_total"] = @(j.source_total);
   d[@"encrypted_images"] = @(j.encrypted_images);
   d[@"decrypted_pages"] = @(j.decrypted_pages);
   d[@"plaintext_verified"] = @(j.plaintext_verified);
@@ -595,7 +600,9 @@ bool move_file_private(const char* src, const std::string& dst, std::string* err
 
 bool download_to_file(const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
-                      const std::string& destination, std::string* error) {
+                      const std::string& destination,
+                      const std::function<void(uint64_t received, uint64_t total)>& on_progress,
+                      std::string* error) {
   @autoreleasepool {
     NSString* url_string = [NSString stringWithUTF8String:url_text.c_str()];
     NSURL* url = url_string.length ? [NSURL URLWithString:url_string] : nil;
@@ -661,8 +668,17 @@ bool download_to_file(const std::string& url_text,
                 }
               }];
     [task resume];
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(3600) * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(sem, deadline) != 0) {
+    const int64_t deadline = now_ms() + 3600LL * 1000LL;
+    bool finished = false;
+    while (!finished && now_ms() < deadline) {
+      finished = dispatch_semaphore_wait(
+                     sem, dispatch_time(DISPATCH_TIME_NOW, 500 * int64_t(NSEC_PER_MSEC))) == 0;
+      const int64_t received = task.countOfBytesReceived;
+      const int64_t total = task.countOfBytesExpectedToReceive;  // negative when unknown
+      if (received > 0 && total > 0)
+        on_progress(static_cast<uint64_t>(received), static_cast<uint64_t>(total));
+    }
+    if (!finished) {
       [task cancel];
       [session invalidateAndCancel];
       if (error) *error = "download timed out";
@@ -889,7 +905,12 @@ void job_worker(std::string id, std::string url_text,
     int64_t started = now_ms();
 
     std::string err;
-    bool downloaded = download_to_file(url_text, headers, source, &err);
+    auto on_progress = [&](uint64_t received, uint64_t total) {
+      job.source_received = received;
+      job.source_total = total;
+      update_job_if_active(id, job);
+    };
+    bool downloaded = download_to_file(url_text, headers, source, on_progress, &err);
     if (!job_is_active(id)) {
       cleanup_temp();
       unlink(output.c_str());
