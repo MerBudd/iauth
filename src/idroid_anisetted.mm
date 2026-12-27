@@ -898,6 +898,7 @@ class AuthState {
     return @{
       @"ok": @YES,
       @"authenticated": @(ok),
+      @"authenticating": @(cfg_auth_running_.load() > 0),
       @"dsid": [NSString stringWithUTF8String:cfg_session_.dsid.c_str()],
       @"pod": [NSString stringWithUTF8String:cfg_session_.pod.c_str()],
       @"storefront": [NSString stringWithUTF8String:cfg_session_.storefront.c_str()],
@@ -918,6 +919,11 @@ class AuthState {
   // Authenticate a standalone Apple Configurator session via /WebObjects/MZFinance.woa/wa/authenticate/
   // using SapPlatform::macos (SAP-200 legacy) + Store AMD. Never logs PII/passwords/tokens.
   NSDictionary* configurator_auth(const std::vector<uint8_t>& body, int* status_out) {
+    struct Running {
+      std::atomic<int>& count;
+      explicit Running(std::atomic<int>& c) : count(c) { ++count; }
+      ~Running() { --count; }
+    } running(cfg_auth_running_);
     if (status_out) *status_out = 500;
     NSData* raw = [NSData dataWithBytes:body.data() length:body.size()];
     id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
@@ -2223,6 +2229,7 @@ class AuthState {
   std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles_;
   std::unique_ptr<apple_auth::SapSession> sap_;
   std::unique_ptr<apple_auth::SapSession> cfg_sap_;
+  std::atomic<int> cfg_auth_running_{0};
   ConfiguratorSession cfg_session_;
   StoreProvSlot store_prov_slots_[kMaxProvSlots];
   uint32_t next_prov_sid_ = 0;

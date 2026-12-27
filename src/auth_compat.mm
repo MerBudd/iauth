@@ -2655,6 +2655,9 @@ static NSData* extract_configurator_auth_payload(id req) {
                                          options:0 error:nil];
 }
 
+// How long accountsd waits after the App Store's password check before it signs in as Configurator.
+constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
+
 // GET /v1/configurator/status, true only when the daemon answers that there is no session.
 static bool configurator_signed_out() {
   int st = 0;
@@ -2665,6 +2668,31 @@ static bool configurator_signed_out() {
   id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                               options:0 error:nil];
   return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+}
+
+// The App Store's password check just failed. When Apple only turned it away, accountsd is starting a
+// Configurator session with that password (schedule_configurator_bootstrap); wait for it. False if none
+// is on its way, as after a cancelled or wrong password.
+static bool wait_for_configurator_session() {
+  const int64_t start = monotonic_ms();
+  bool begun = false;
+  for (;;) {
+    int st = 0;
+    std::vector<uint8_t> resp;
+    if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
+      return false;
+    }
+    id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
+                                                options:0 error:nil];
+    if (![status isKindOfClass:[NSDictionary class]]) return false;
+    if ([status[@"authenticated"] boolValue]) return true;
+    const bool running = [status[@"authenticating"] boolValue];
+    if (begun && !running) return false;  // refused, or it needs a two-factor code
+    begun = begun || running;
+    const int64_t waited = monotonic_ms() - start;
+    if (waited > (begun ? 40000LL : kConfiguratorBootstrapDelayMs + 1500LL)) return false;
+    usleep(250000);
+  }
 }
 
 // The purchase went through, but for the Mac build of an app that also has an iPhone one. The reply's
@@ -2730,7 +2758,7 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
 
   NSData* bodyCopy = [jbody copy];
   NSString* dsidCopy = [dsidStr copy];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kConfiguratorBootstrapDelayMs * NSEC_PER_MSEC),
                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       int sst = 0;
@@ -2955,7 +2983,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
           NSString* sfStrong = [sf copy];
           NSString* xtokStrong = [xtok copy];
           NSString* ckStrong = [cookieRaw copy];
-          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          // Acquires the app and answers the purchase with it; false, unanswered, if it can't be had.
+          __block bool sessionMissing = false;
+          bool (^acquire)() = ^bool() {
             @autoreleasepool {
               NSData* synthData = nil;
               NSDictionary* synthDict = nil;
@@ -2999,17 +3029,44 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 if (orig_purchase_proto_handle) {
                   orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
                 }
-                return;
+                return true;
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
+              sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
+              return false;
+            }
+          };
+          // With the original answer the App Store asks for the password. If Apple turns that away
+          // but a Configurator session comes out of it, finish the purchase here, not on a second tap.
+          void (^afterSignIn)(id) = ^(id urlAction) {
+            id failure = [urlAction respondsToSelector:sel_registerName("error")]
+                ? ((id (*)(id, SEL))objc_msgSend)(urlAction, sel_registerName("error")) : nil;
+            if (!failure || !sessionMissing) {
+              wrapped(urlAction);
+              return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+              @autoreleasepool {
+                if (wait_for_configurator_session()) {
+                  logf("Configurator session ready after the failed sign-in: finishing the purchase");
+                  if (acquire()) return;
+                }
+                wrapped(urlAction);
+              }
+            });
+          };
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+              if (acquire()) return;
               id answer = origDecoded;
               if (isIncompat && configurator_signed_out()) {
                 logf("Configurator session missing: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
               if (orig_purchase_proto_handle) {
-                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer, wrapped);
+                orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, answer,
+                                           isSignInReq ? afterSignIn : wrapped);
               }
             }
           });
@@ -5349,8 +5406,8 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
              errDom.UTF8String ?: "nil", errCode, errHttp, errDesc.UTF8String ?: "nil");
       }
       if (cfgAuthCopy.length > 0 && store_auth_was_throttled(error)) {
-        // The purchase fails, but the Configurator channel signs in elsewhere and may still be open.
-        // With a session there, the next tap on Get is served by the signin-2072-free fallback.
+        // The Configurator channel signs in elsewhere and may still be open. appstored waits for this
+        // session (wait_for_configurator_session) to finish the purchase that asked for the password.
         logf("StoreAuth throttled: starting the Configurator session with this sign-in");
         schedule_configurator_bootstrap(cfgAuthCopy, nil);
       }
