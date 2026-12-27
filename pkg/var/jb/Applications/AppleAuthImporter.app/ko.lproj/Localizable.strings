@@ -73,4 +73,4 @@
 "Erase Failed" = "지우기 실패";
 "OK" = "확인";
 "Sign In with iAuth" = "iAuth로 로그인";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "이 앱은 Mac용으로 제공되지 않습니다. iAuth 앱을 열고 ‘iPhone 전용 앱’에서 로그인한 다음 다시 다운로드하십시오.";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "iAuth 앱을 열고 ‘iPhone 전용 앱’에서 로그인한 다음 이 앱을 다시 다운로드하십시오.";
