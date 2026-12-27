@@ -73,4 +73,4 @@
 "Erase Failed" = "ลบไม่สำเร็จ";
 "OK" = "ตกลง";
 "Sign In with iAuth" = "ลงชื่อเข้าด้วย iAuth";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "แอปนี้ไม่มีให้บริการบน Mac ให้เปิดแอป iAuth ลงชื่อเข้าที่ “แอปสำหรับ iPhone เท่านั้น” แล้วดาวน์โหลดอีกครั้ง";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "เปิดแอป iAuth ลงชื่อเข้าที่ “แอปสำหรับ iPhone เท่านั้น” แล้วดาวน์โหลดแอปนี้อีกครั้ง";
