@@ -2264,6 +2264,57 @@ static NSData* fetch_kbsync_with_hw(uint64_t dsid, NSString* hwHint, char* outHe
 static std::atomic<int> g_dd_last_purchase_free{-1};
 static std::atomic<int64_t> g_dd_last_purchase_free_ms{0};
 
+// The account of the purchase being sent. MZBuy (dt:1) does not know its name and asks to
+// "Enter the password for [?].", so the prompt gets it from here. Never log the name.
+static uint64_t account_extract_dsid(id account);
+static pthread_mutex_t g_buy_account_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString* g_buy_account_name = nil;
+static uint64_t g_buy_account_dsid = 0ULL;
+
+static void remember_buy_account(id account) {
+  SEL nameSel = sel_registerName("username");
+  if (![account respondsToSelector:nameSel]) return;
+  id name = ((id (*)(id, SEL))objc_msgSend)(account, nameSel);
+  uint64_t dsid = account_extract_dsid(account);
+  if (![name isKindOfClass:[NSString class]] || [(NSString*)name length] == 0 || dsid == 0) return;
+  pthread_mutex_lock(&g_buy_account_mu);
+  g_buy_account_name = [(NSString*)name copy];
+  g_buy_account_dsid = dsid;
+  pthread_mutex_unlock(&g_buy_account_mu);
+}
+
+// Text for a log line, without the account name name_account_in_dialog may have put in it.
+static NSString* without_buy_account_name(NSString* text) {
+  pthread_mutex_lock(&g_buy_account_mu);
+  NSString* name = g_buy_account_name;
+  pthread_mutex_unlock(&g_buy_account_mu);
+  if (!name || ![text isKindOfClass:[NSString class]]) return text;
+  return [text stringByReplacingOccurrencesOfString:name withString:@"[account]"];
+}
+
+// A copy of a purchase response whose dialog names the account where Apple left "[?]".
+// The placeholder is the same in every language.
+static id name_account_in_dialog(id response, uint64_t dsid) {
+  if (![response isKindOfClass:[NSDictionary class]]) return response;
+  NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
+  if (![dialog isKindOfClass:[NSDictionary class]]) return response;
+  pthread_mutex_lock(&g_buy_account_mu);
+  NSString* name = (dsid != 0 && dsid == g_buy_account_dsid) ? g_buy_account_name : nil;
+  pthread_mutex_unlock(&g_buy_account_mu);
+  if (!name) return response;
+  NSMutableDictionary* named = nil;
+  for (NSString* key in @[@"message", @"explanation"]) {
+    NSString* text = dialog[key];
+    if (![text isKindOfClass:[NSString class]] || ![text containsString:@"[?]"]) continue;
+    if (!named) named = [dialog mutableCopy];
+    named[key] = [text stringByReplacingOccurrencesOfString:@"[?]" withString:name];
+  }
+  if (!named) return response;
+  NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
+  copy[@"dialog"] = named;
+  return copy;
+}
+
 static id (*orig_ams_encode_purchase)(id, SEL) = nullptr;
 static id hook_ams_encode_purchase(id self, SEL _cmd) {
   int has_acct = 0;
@@ -2279,7 +2330,9 @@ static id hook_ams_encode_purchase(id self, SEL _cmd) {
       ? ((id (*)(id, SEL))objc_msgSend)(self, infoSel) : nil;
   if (info) {
     if ([info respondsToSelector:sel_registerName("account")]) {
-      has_acct = (((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("account")) != nil) ? 1 : 0;
+      id account = ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("account"));
+      has_acct = (account != nil) ? 1 : 0;
+      if (g_is_appstored) remember_buy_account(account);
     }
     if ([info respondsToSelector:sel_registerName("isFree")]) {
       is_free = ((BOOL (*)(id, SEL))objc_msgSend)(info, sel_registerName("isFree")) ? 1 : 0;
@@ -2398,8 +2451,8 @@ static NSString* describe_dialog_request(id req) {
     }
   }
   return [NSString stringWithFormat:@"title=\"%@\" msg=\"%@\" btns=[%@]",
-          [title isKindOfClass:[NSString class]] ? title : @"none",
-          [msg isKindOfClass:[NSString class]] ? msg : @"none",
+          [title isKindOfClass:[NSString class]] ? without_buy_account_name(title) : @"none",
+          [msg isKindOfClass:[NSString class]] ? without_buy_account_name(msg) : @"none",
           [bdesc componentsJoinedByString:@","]];
 }
 
@@ -2698,6 +2751,12 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
        actSummary.UTF8String ?: "none",
        custMsg ? custMsg.UTF8String : "none",
        dlgSummary.UTF8String ?: "none");
+
+  if (g_is_appstored && dd_is_buy_path(path)) {
+    uint64_t dsid = 0;
+    dd_extract_buy_context_from_task(task, nullptr, nullptr, &dsid, nullptr, nullptr, nullptr, nullptr, nullptr);
+    decodedObj = name_account_in_dialog(decodedObj, dsid);
+  }
 
   if (completion) {
     void (^origComp)(id) = [(void (^)(id))completion copy];
@@ -4787,7 +4846,7 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
              actHdr ? actHdr.UTF8String : "none", actDataLen,
              retryAfter ? retryAfter.UTF8String : "none",
              custMsg ? custMsg.UTF8String : "none",
-             dlgTitle ? dlgTitle.UTF8String : "none",
+             dlgTitle ? without_buy_account_name(dlgTitle).UTF8String : "none",
              errDom.UTF8String ?: "nil", errCode, errHttp, errDesc.UTF8String ?: "nil");
       }
       if (cfgAuthCopy.length > 0 && !error && result &&
