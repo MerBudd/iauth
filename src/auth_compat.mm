@@ -4267,8 +4267,10 @@ static NSString* dd_fairplay_queue_asset(NSString* sourceURL, NSArray<NSData*>* 
 
 // Downloads and decryptions started when the purchase was answered, by item id. appstored takes up
 // one app at a time, and only some ten seconds after its purchase, so this time is otherwise lost.
-// The daemon runs four jobs at most: two here leave room for the app appstored is on.
-constexpr NSUInteger kMaxPrefetched = 2;
+// The daemon runs four jobs at most (kMaxRunningJobs): the apps appstored is on, as many as the App
+// Store downloads at a time, and one that was just bought.
+constexpr long kMaxPreparing = 3;
+constexpr NSUInteger kMaxPrefetched = 1;
 // The daemon vouches for a decrypted app for 15 minutes; past this, start over instead.
 constexpr int64_t kPrefetchMaxAgeMs = 10LL * 60LL * 1000LL;
 static NSMutableDictionary<NSNumber*, NSDictionary*>* g_dd_fp_prefetched = nil;
@@ -4334,9 +4336,9 @@ static void dd_fairplay_prefetch_song(NSDictionary* song) {
 static void dd_fairplay_prefetch(NSDictionary* buyReply) {
   if (![buyReply isKindOfClass:[NSDictionary class]]) return;
   NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
-  for (NSUInteger i = 0; i < songs.count && i < kMaxPrefetched; ++i) {
-    if ([songs[i] isKindOfClass:[NSDictionary class]]) dd_fairplay_prefetch_song(songs[i]);
-  }
+  // appstored takes the apps of a bundle in an order of its own. One fetched ahead of its turn would
+  // only slow down those the App Store shows as downloading.
+  if (songs.count == 1 && [songs[0] isKindOfClass:[NSDictionary class]]) dd_fairplay_prefetch_song(songs[0]);
 }
 
 // The prefetched asset for this download, if it is still good. It is the caller's from here on.
@@ -4461,7 +4463,11 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
     return true;
   };
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  // Counts from the last data to arrive: a large app may take longer than this, above all next to
+  // others. The daemon ends a download that takes an hour.
+  constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
+  int64_t deadline = monotonic_ms() + kStalledMs;
+  uint64_t arrived = 0;
   int shown = -1;  // percent last shown in the App Store
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
@@ -4515,6 +4521,10 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     const uint64_t total = parse_u64_obj(dict[@"source_total"]);
     if (total > 0) {
       const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      if (received != arrived) {
+        arrived = received;
+        deadline = monotonic_ms() + kStalledMs;
+      }
       const int percent = static_cast<int>(received * 100 / total);
       if (percent != shown) {
         shown = percent;
@@ -4728,10 +4738,9 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     orig_app_dl_main(self, _cmd, handler);
     return;
   }
-  // With the prefetched ones, no more than the daemon takes at once (kMaxRunningJobs).
   static dispatch_semaphore_t preparing = nil;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(2); });
+  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(kMaxPreparing); });
 
   void (^finish)(NSError*) = [handler copy];
   dd_add_waiting_download(queue, 1);
