@@ -16,7 +16,7 @@
 | `POST /v1/mescal-sign` (also `/sign`) | Signs raw request payload (or SHA-1 digest) with a live SAP-200 (`SapPlatform::macos`) session, returning raw binary signature bytes (`application/octet-stream`). |
 | `GET /v1/configurator/status` | Reports persisted Apple Configurator session state (`authenticated`, `dsid`, `pod`, `storefront`, `cookies`, `guid`, `hits`). |
 | `POST /v1/configurator/auth` | Authenticates a standalone Apple Configurator session (`/WebObjects/MZFinance.woa/wa/authenticate/`, `Configurator/2.21` UA + legacy SAP-200 + Store AMD) from JSON `{email, password, code?}` and persists only `{dsid, password_token, pod, storefront, cookies}` (never stores plaintext password). |
-| `POST /v1/configurator/acquire` | Acquires a plaintext universal iOS `.ipa` + `sinfs` XML plist (`purchaseSuccess`) via `Configurator/2.21` (`uclient-api` MDM version lookup + `DownloadDispatch/ent/download` + automatic free-license `MZFinance/buyProduct` `STDQ`/`GAME` + `volumeStoreDownloadProduct` / `/r/redownload` fallbacks). |
+| `POST /v1/configurator/acquire` | Acquires a plaintext universal iOS `.ipa` + `sinfs` XML plist (`purchaseSuccess`) via `Configurator/2.21` (`uclient-api` MDM version lookup + `DownloadDispatch/ent/download` + automatic free-license `MZFinance/buyProduct` `STDQ`/`GAME` + `volumeStoreDownloadProduct` / `/r/redownload` fallbacks). An App Store bundle fails with `error:"app_bundle"` and its apps in `bundle_items`, read from the bundle's page on `apps.apple.com`; acquire those instead. |
 | `POST /v1/configurator/erase` | Clears persisted `configurator_session.json` and in-memory Configurator SAP/session state. |
 
 ## `idroid-nacd` HTTP API (`127.0.0.1:19836`)
