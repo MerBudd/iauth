@@ -47,6 +47,20 @@
 @implementation IDroidProgressCoordinator
 @end
 
+// The parts of IXAppInstallCoordinator and IXPromisedStreamingZipTransfer used below.
+@protocol IDroidInstallCoordinator
+- (BOOL)hasAppAssetPromise;
+- (BOOL)setAppAssetPromise:(id)promise error:(NSError* __autoreleasing*)error;
+@end
+@protocol IDroidZipPromise
+- (instancetype)initWithName:(NSString*)name
+                      client:(unsigned long long)client
+         streamingZipOptions:(NSDictionary*)options
+                 archiveSize:(unsigned long long)archiveSize
+             diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
+- (void)setPercentComplete:(double)fraction;
+@end
+
 @implementation IDroidNoRedirectDelegate
 - (void)URLSession:(NSURLSession*)session
               task:(NSURLSessionTask*)task
@@ -4138,6 +4152,45 @@ static void dd_show_download_progress(NSString* bid, double fraction) {
       observer, sel, coordinator, value * 100.0, kPhaseInstalling, 0.0);
 }
 
+// Download progress on the Home Screen.
+//
+// installcoordinationd computes the icon's progress from the coordinator's app asset promise, which
+// appstored only sets once its own transfer starts. Until then a stand-in promise carries the
+// daemon's progress. appstored's promise then supersedes it: installcoordinationd detaches the old
+// one before cancelling it, so the install goes on. The stand-in never completes, which is what
+// would start an install. appstored uses an empty promise of this kind itself ("fake-promise").
+static char kHomePromiseKey;
+
+static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
+  constexpr unsigned long long kClientAppStore = 1;  // IXClientAppStore
+  id coordinator = dlTask ? get_ivar_obj(dlTask, "_coordinator") : nil;
+  Class cls = objc_getClass("IXPromisedStreamingZipTransfer");
+  if (!cls || ![coordinator respondsToSelector:@selector(hasAppAssetPromise)] ||
+      ![coordinator respondsToSelector:@selector(setAppAssetPromise:error:)] ||
+      ![cls instancesRespondToSelector:@selector(setPercentComplete:)] ||
+      ![cls instancesRespondToSelector:@selector(initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:)]) {
+    logf("home screen progress unavailable");
+    return nil;
+  }
+  // One from an earlier attempt may hold data already: leave it alone.
+  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) return nil;
+  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
+                                                                          client:kClientAppStore
+                                                             streamingZipOptions:@{}
+                                                                     archiveSize:total
+                                                                 diskSpaceNeeded:0];
+  if (!promise) return nil;
+  NSError* error = nil;
+  if (![(id<IDroidInstallCoordinator>)coordinator setAppAssetPromise:promise error:&error]) {
+    logf("home screen progress refused err=%s:%ld", error.domain.UTF8String ?: "nil",
+         static_cast<long>(error.code));
+    return nil;
+  }
+  // Kept until the task is done, by when appstored has set its own.
+  objc_setAssociatedObject(dlTask, &kHomePromiseKey, promise, OBJC_ASSOCIATION_RETAIN);
+  return promise;
+}
+
 // appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
 // ring back to zero, so it is not reported.
 static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
@@ -4193,7 +4246,8 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
   constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
   int64_t deadline = monotonic_ms() + kStalledMs;
   uint64_t arrived = 0;
-  int shown = -1;  // percent last shown in the App Store
+  int shown = -1;  // percent last shown
+  id<IDroidZipPromise> homePromise = nil;
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
@@ -4252,8 +4306,11 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       }
       const int percent = static_cast<int>(received * 100 / total);
       if (percent != shown) {
+        if (shown < 0) homePromise = dd_start_home_progress(dlTask, total);
         shown = percent;
-        dd_show_download_progress(bid, static_cast<double>(received) / static_cast<double>(total));
+        const double fraction = static_cast<double>(received) / static_cast<double>(total);
+        dd_show_download_progress(bid, fraction);
+        [homePromise setPercentComplete:std::min(fraction, 0.99)];
       }
     }
     usleep(200000);
