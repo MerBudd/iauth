@@ -33,6 +33,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
 - **FairPlay Guard**: Because `fairplayd.H2` is disabled on iDroid, `TweakInject.dylib` short-circuits `bootstrap_look_up*` and `xpc_connection_create_mach_service` for `com.apple.fairplayd*` / `com.apple.fpsd*`, and `AuthCompat.dylib` guards `AMSFairPlayContext`, `AMSKeybag` context queries, and `SSVFairPlay*` so store processes never block on missing FairPlay daemons.
 - **Storefront & Media Token**:
   - Disables AppSSO and HTTP/3 on `amp-api` / `mzstatic.com`. (`NSPPrivateAccessTokenFetcher` fails fast natively once `com.apple.networkserviceproxy` is disabled upstream.)
+  - Reports the account's storefront with the iPhone's platform number (`143480-2,29`). Apple answers the sign-in and the purchase, which go out as `MacAppStore`, with the Mac's (`,13`), and the App Store reloaded its page when the account changed between the two.
   - Captures storefront `apiToken` responses as a fallback for `AMSMediaTokenService.fetchMediaToken`.
   - Repairs `Placeholder.mill` `iconArtwork` URLs in `amp-api` responses.
   - Initializes the iTunes Store account type in `accountsd` (`_addiTunesStoreAccountType`) and disables AMS reverse push (`AMSDefaults.reversePushEnabled = 2`).
