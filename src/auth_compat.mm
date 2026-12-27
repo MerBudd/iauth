@@ -2651,16 +2651,29 @@ static bool is_mac_build_buy_response(NSDictionary* pd) {
 
 // "App Not Compatible" is a dead end when all that is missing is the Configurator session. Say so, and
 // where to start one: Apple wants a two-factor code for it, which only the iAuth app can ask for.
+// The iAuth app's own translation of `english`, so the dialog names its section the way the app
+// does. nil if the file can't be read from here or has no such text.
+static NSString* iauth_app_text(NSString* english) {
+  NSBundle* app = [NSBundle bundleWithPath:@"/var/jb/Applications/AppleAuthImporter.app"];
+  NSString* lang = [NSBundle preferredLocalizationsFromArray:app.localizations ?: @[]
+                                              forPreferences:NSLocale.preferredLanguages].firstObject;
+  NSString* path = lang ? [app pathForResource:@"Localizable" ofType:@"strings"
+                                   inDirectory:nil forLocalization:lang] : nil;
+  NSString* text = path ? [NSDictionary dictionaryWithContentsOfFile:path][english] : nil;
+  return [text isKindOfClass:[NSString class]] ? text : nil;
+}
+
 static id ask_for_configurator_sign_in(id response) {
   if (![response isKindOfClass:[NSDictionary class]]) return response;
   NSDictionary* dialog = ((NSDictionary*)response)[@"dialog"];
   if (![dialog isKindOfClass:[NSDictionary class]]) return response;
   bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
   NSMutableDictionary* pointer = [dialog mutableCopy];
-  pointer[@"message"] = chinese ? @"需要在 iAuth 中登录" : @"Sign In with iAuth";
-  pointer[@"explanation"] = chinese
-      ? @"此 App 未向 Mac 提供。请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载。"
-      : @"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again.";
+  NSString* title = @"Sign In with iAuth";
+  NSString* body = @"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again.";
+  pointer[@"message"] = iauth_app_text(title) ?: (chinese ? @"需要在 iAuth 中登录" : title);
+  pointer[@"explanation"] = iauth_app_text(body)
+      ?: (chinese ? @"此 App 未向 Mac 提供。请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载。" : body);
   NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
   copy[@"dialog"] = pointer;
   return copy;
