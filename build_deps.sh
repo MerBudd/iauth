@@ -30,6 +30,16 @@ fi
 
 mkdir -p "$BUILD/obj/mbedtls" "$BUILD/obj/apple_auth" "$BUILD/include/apple_auth" "$BUILD/lib"
 
+# The flags below are split at spaces, and Xcode may be on a drive that has some in its name.
+case "$SDK" in *" "*)
+  ln -sfn "$SDK" "$BUILD/iphoneos.sdk"
+  SDK="$BUILD/iphoneos.sdk"
+esac
+case "$CC$CXX" in *" "*)
+  CC="xcrun --sdk iphoneos clang"
+  CXX="xcrun --sdk iphoneos clang++"
+esac
+
 # 1. Static export.h for apple-auth
 cat > "$BUILD/include/apple_auth/export.h" <<'EOF'
 #ifndef APPLE_AUTH_EXPORT_H
