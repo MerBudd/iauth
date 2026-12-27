@@ -49,6 +49,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   - Auto-resolves the `"Require password for additional purchases on this device?"` policy dialog (`Require After 15 Minutes`) in `PerformPurchaseTask` so `buyProduct` proceeds smoothly after password entry.
   - When `buyProduct` succeeds with the Mac build of an app that also has an iPhone one (asset on `osxapps.itunes.apple.com`, e.g. WhatsApp), the whole reply is replaced by the Configurator's for the iPhone build. Its version and metadata then match the downloaded app; under the Mac build's, `installd` refuses it with `BundleiTunesMetadataVersionMismatch`. If the Configurator has no answer, the original reply is kept.
   - Retains a multi-stage fallback in `AppInstallDownloadTask` (Configurator daemon acquire / `ClonedBuy` / `FinanceBuy` / `volumeStoreDownloadProduct` / `DownloadDispatch`) in case a response ever includes `dp_info`.
+  - The `buyProduct` User-Agent names macOS 26.6 (`25F84`), like the iCloud identity; with an older one Apple refuses apps whose Mac version needs more (*"requires macOS 15.0 or later"*). Sign-in keeps macOS 13.1. If an app needs an even newer macOS, the Configurator fallback above fetches the iPhone version.
 
 ## 5. Offline FairPlay Decryption (opt-in, user-imported authorization)
 
