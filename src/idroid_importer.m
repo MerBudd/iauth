@@ -7,7 +7,8 @@
 // (127.0.0.1:6968); the root daemon owns the private key files and the actual
 // decryption.  Using an in-process browser avoids UIDocumentPickerViewController
 // hanging on a full-screen blank remote scene when iDroid's fileproviderd/bird
-// stalls on unsupported FPFS ACLs.
+// stalls on unsupported FPFS ACLs.  It also signs in to the Apple Configurator
+// session of idroid-anisetted (127.0.0.1:6969), including the two-factor code.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -17,6 +18,7 @@
 #import "jbroot.h"
 
 static NSString *const kIDroidFairPlayService = @"http://127.0.0.1:6968";
+static NSString *const kIDroidStoreService = @"http://127.0.0.1:6969";
 static const NSUInteger kIDroidMaxImportBytes = 16u * 1024u * 1024u;
 static const NSUInteger kIDroidScanMaxDepth = 3u;
 static const NSUInteger kIDroidScanMaxVisited = 1000u;
@@ -35,6 +37,10 @@ static NSString *IDroidBootstrapTmp(void) {
     path = @(idroid_jbpath("/tmp"));
   });
   return path;
+}
+
+static NSString *IDroidText(NSString *chinese, NSString *english) {
+  return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english;
 }
 
 static UILabel *IDroidMakeLabel(NSString *text, UIFont *font, UIColor *color) {
@@ -708,6 +714,8 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 @property (nonatomic, strong) UIButton *chooseButton;
 @property (nonatomic, strong) UIButton *refreshButton;
 @property (nonatomic, strong) UIButton *eraseButton;
+@property (nonatomic, strong) UILabel *storeStatusLabel;
+@property (nonatomic, strong) UIButton *storeSignInButton;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL available;
 @property (nonatomic, assign) BOOL pendingPresentPicker;
@@ -811,6 +819,19 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   buttonRow.translatesAutoresizingMaskIntoConstraints = NO;
   [stack addArrangedSubview:buttonRow];
 
+  [stack addArrangedSubview:IDroidMakeLabel(IDroidText(@"仅限 iPhone 的 App", @"iPhone-only apps"),
+                                            [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
+                                            [UIColor labelColor])];
+  self.storeStatusLabel = IDroidMakeLabel(@" ", [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
+                                          [UIColor secondaryLabelColor]);
+  [stack addArrangedSubview:self.storeStatusLabel];
+  self.storeSignInButton = IDroidMakeButton(IDroidText(@"登录以下载…", @"Sign In to Download…"), [UIColor systemBlueColor]);
+  [self.storeSignInButton addTarget:self
+                             action:@selector(storeSignInTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+  [self.storeSignInButton.heightAnchor constraintEqualToConstant:44].active = YES;
+  [stack addArrangedSubview:self.storeSignInButton];
+
   UILabel *helpTitle = IDroidMakeLabel(@"如何准备授权", [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline],
                                        [UIColor labelColor]);
   [stack addArrangedSubview:helpTitle];
@@ -867,6 +888,8 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   BOOL idle = !self.busy;
   self.chooseButton.enabled = idle;
   self.refreshButton.enabled = idle;
+  self.storeSignInButton.enabled = idle;
+  self.storeSignInButton.alpha = idle ? 1.0 : 0.55;
   self.eraseButton.enabled = idle && self.available;
   self.chooseButton.alpha = idle ? 1.0 : 0.55;
   self.refreshButton.alpha = idle ? 1.0 : 0.55;
@@ -883,10 +906,26 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
                  body:(NSData *)body
           contentType:(NSString *)contentType
            completion:(void (^)(NSDictionary *json, long status, NSError *error))completion {
-  NSURL *url = [NSURL URLWithString:[kIDroidFairPlayService stringByAppendingString:path]];
+  [self requestService:kIDroidFairPlayService
+                method:method
+                  path:path
+                  body:body
+           contentType:contentType
+               timeout:30.0
+            completion:completion];
+}
+
+- (void)requestService:(NSString *)service
+                method:(NSString *)method
+                  path:(NSString *)path
+                  body:(NSData *)body
+           contentType:(NSString *)contentType
+               timeout:(NSTimeInterval)timeout
+            completion:(void (^)(NSDictionary *json, long status, NSError *error))completion {
+  NSURL *url = [NSURL URLWithString:[service stringByAppendingString:path]];
   NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                      timeoutInterval:30.0];
+                                                      timeoutInterval:timeout];
   request.HTTPMethod = method;
   if (body) request.HTTPBody = body;
   if (contentType.length) [request setValue:contentType forHTTPHeaderField:@"Content-Type"];
@@ -906,8 +945,150 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
   [task resume];
 }
 
+// The Apple Configurator session idroid-anisetted downloads iPhone-only apps with. Apple ends it
+// after a while and wants a two-factor code for a new one, which the App Store has no way to ask for.
+- (void)refreshStoreStatus {
+  __weak typeof(self) weakSelf = self;
+  [self requestService:kIDroidStoreService
+                method:@"GET"
+                  path:@"/v1/configurator/status"
+                  body:nil
+           contentType:nil
+               timeout:30.0
+            completion:^(NSDictionary *json, long status, NSError *error) {
+              (void)error;
+              typeof(self) self = weakSelf;
+              if (!self) return;
+              if (status != 200 || !json) {
+                self.storeStatusLabel.text = IDroidText(@"无法连接 idroid-anisetted。若刚安装本包，请先重启 iDroid。",
+                                                        @"Can't reach idroid-anisetted. If you just installed iAuth, restart iDroid.");
+              } else if ([json[@"authenticated"] boolValue]) {
+                self.storeStatusLabel.text = IDroidText(@"已登录。如果 App Store 仍提示不兼容，请重新登录。",
+                                                        @"Signed in. If the App Store still says an app is not compatible, sign in again.");
+              } else {
+                self.storeStatusLabel.text = IDroidText(@"未登录。App Store 会对未向 Mac 提供的 App 提示不兼容。",
+                                                        @"Not signed in. The App Store will say “App Not Compatible” for apps that aren't offered on Macs.");
+              }
+            }];
+}
+
+- (void)storeSignInTapped {
+  UIAlertController *alert = [UIAlertController
+      alertControllerWithTitle:IDroidText(@"登录 Apple 账户", @"Sign In to Apple Account")
+                       message:IDroidText(@"请使用 App Store 中登录的账户。密码只发送给 Apple，不会保存。",
+                                          @"Use the account you use in the App Store. The password goes to Apple only and is not saved.")
+                preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+    textField.placeholder = IDroidText(@"电子邮件或电话号码", @"Email or Phone Number");
+    textField.keyboardType = UIKeyboardTypeEmailAddress;
+    textField.autocorrectionType = UITextAutocorrectionTypeNo;
+    textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+  }];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+    textField.placeholder = IDroidText(@"密码", @"Password");
+    textField.secureTextEntry = YES;
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"取消", @"Cancel")
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  __weak typeof(self) weakSelf = self;
+  __weak UIAlertController *weakAlert = alert;
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:IDroidText(@"登录", @"Sign In")
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 NSArray<UITextField *> *fields = weakAlert.textFields;
+                                 if (fields.count < 2) return;
+                                 NSString *account = [fields[0].text
+                                     stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                                 NSString *password = fields[1].text;
+                                 if (!account.length || !password.length) return;
+                                 [weakSelf storeSignInWithAccount:account password:password code:nil];
+                               }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptStoreCodeForAccount:(NSString *)account password:(NSString *)password retry:(BOOL)retry {
+  NSString *message =
+      retry ? IDroidText(@"Apple 没有接受这个验证码或密码。请重新输入验证码，或取消后重新登录。",
+                         @"Apple didn't accept the code or the password. Enter the code again, or cancel and start over.")
+            : IDroidText(@"请输入 Apple 发送到你其他设备的验证码。如果没有收到，请取消并检查密码。",
+                         @"Enter the code Apple sent to your other devices. If none arrives, cancel and check the password.");
+  UIAlertController *alert = [UIAlertController alertControllerWithTitle:IDroidText(@"双重认证", @"Two-Factor Authentication")
+                                                                 message:message
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+    textField.placeholder = @"123456";
+    textField.keyboardType = UIKeyboardTypeNumberPad;
+    textField.textContentType = UITextContentTypeOneTimeCode;
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:IDroidText(@"取消", @"Cancel")
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+  __weak typeof(self) weakSelf = self;
+  __weak UIAlertController *weakAlert = alert;
+  [alert addAction:[UIAlertAction
+                       actionWithTitle:IDroidText(@"继续", @"Continue")
+                                 style:UIAlertActionStyleDefault
+                               handler:^(UIAlertAction *action) {
+                                 (void)action;
+                                 NSString *code = [weakAlert.textFields.firstObject.text
+                                     stringByReplacingOccurrencesOfString:@" "
+                                                               withString:@""];
+                                 if (!code.length) return;
+                                 [weakSelf storeSignInWithAccount:account password:password code:code];
+                               }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)storeSignInWithAccount:(NSString *)account password:(NSString *)password code:(NSString *)code {
+  if (self.busy) return;
+  NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+    @"email": account,
+    @"password": password,
+  }];
+  if (code.length) payload[@"code"] = code;
+  NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+  if (!body) return;
+  self.busy = YES;
+  self.storeStatusLabel.text = IDroidText(@"正在登录…", @"Signing in…");
+  __weak typeof(self) weakSelf = self;
+  [self requestService:kIDroidStoreService
+                method:@"POST"
+                  path:@"/v1/configurator/auth"
+                  body:body
+           contentType:@"application/json"
+               timeout:120.0
+            completion:^(NSDictionary *json, long status, NSError *error) {
+              typeof(self) self = weakSelf;
+              if (!self) return;
+              self.busy = NO;
+              [self refreshStoreStatus];
+              if (status == 200) {
+                [self alertTitle:IDroidText(@"已登录", @"Signed In")
+                         message:IDroidText(@"请回到 App Store 重新下载。", @"Go back to the App Store and download the app again.")
+                            then:^{ [self runPendingActionIfReady]; }];
+                return;
+              }
+              if ([json[@"needs_2fa"] boolValue]) {
+                [self promptStoreCodeForAccount:account password:password retry:code.length > 0];
+                return;
+              }
+              NSString *reason = [json[@"error"] isKindOfClass:[NSString class]]
+                                     ? json[@"error"]
+                                     : (error.localizedDescription
+                                            ?: IDroidText(@"请确认 idroid-anisetted 正在运行。",
+                                                          @"Make sure idroid-anisetted is running."));
+              [self alertTitle:IDroidText(@"登录失败", @"Sign-In Failed")
+                       message:reason
+                          then:^{ [self runPendingActionIfReady]; }];
+            }];
+}
+
 - (void)refreshStatus {
   if (self.busy) return;
+  [self refreshStoreStatus];
   self.busy = YES;
   self.statusLabel.text = @"正在检查授权状态…";
   __weak typeof(self) weakSelf = self;
