@@ -36,6 +36,14 @@
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
 @end
 
+// Stands in for the IXAppInstallCoordinator that AppInstallObserver reads the bundle ID from.
+@interface IDroidProgressCoordinator : NSObject
+@property (nonatomic, copy) NSString* bundleID;
+@property (nonatomic, strong) NSUUID* uniqueIdentifier;
+@end
+@implementation IDroidProgressCoordinator
+@end
+
 @implementation IDroidNoRedirectDelegate
 - (void)URLSession:(NSURLSession*)session
               task:(NSURLSessionTask*)task
@@ -4267,6 +4275,89 @@ static NSString* dd_fairplay_take_prefetched(uint64_t itemId, NSString* sourceUR
 // Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
 // It returns when the file is ready to be served (or failed); appstored then downloads
 // that local file itself.
+// Download progress in the App Store.
+//
+// While idroid-fairplayd fetches an app, appstored has not started its own transfer, so the App
+// Store would show nothing. The way in is appstored's observer callback for install progress. It
+// places an app on the ring at 0.6 + 0.4 * progress (downloading is the first 0.6, installing the
+// rest) without a lower bound, so a negative progress lands in the download part. The ASDProgress
+// setters, which appstored calls next, tell ours by that sign and make it a download.
+constexpr double kRingDownload = 0.6;
+constexpr double kRingInstall = 0.4;
+static char kProgressMarkedKey;
+
+static void (*orig_asd_set_install_units)(id, SEL, long long) = nullptr;
+static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
+  if (units < 0) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    units = 0;
+  }
+  if (orig_asd_set_install_units) orig_asd_set_install_units(self, _cmd, units);
+}
+
+static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
+static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
+  constexpr long long kDownloading = 2, kInstalling = 4;
+  if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    phase = kDownloading;
+  }
+  if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
+}
+
+static void dd_show_download_progress(NSString* bid, double fraction) {
+  if (bid.length == 0 || !orig_asd_set_install_units || !orig_asd_set_phase) return;
+  static id observer = nil;
+  static dispatch_once_t once;
+  SEL sel = sel_registerName("coordinator:didUpdateProgress:forPhase:overallProgress:");
+  dispatch_once(&once, ^{
+    // The callback uses nothing of the observer itself, and init would register a second one.
+    Class cls = objc_getClass("AppInstallObserver");
+    if (cls && class_getInstanceMethod(cls, sel)) observer = [cls alloc];
+    logf("download progress %s", observer ? "on" : "unavailable");
+  });
+  if (!observer) return;
+  IDroidProgressCoordinator* coordinator = [[IDroidProgressCoordinator alloc] init];
+  coordinator.bundleID = bid;
+  coordinator.uniqueIdentifier = [NSUUID UUID];
+  // Short of the end, where the progress would no longer be negative.
+  const double shown = std::min(std::max(fraction, 0.0), 0.99) * kRingDownload;
+  const double value = (shown - kRingDownload) / kRingInstall;
+  constexpr unsigned long long kPhaseInstalling = 1;  // IXCoordinatorProgressPhaseInstalling
+  // appstored takes a percentage here.
+  ((void (*)(id, SEL, id, double, unsigned long long, double))objc_msgSend)(
+      observer, sel, coordinator, value * 100.0, kPhaseInstalling, 0.0);
+}
+
+// appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
+// ring back to zero, so it is not reported.
+static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
+
+static void dd_mute_local_transfer(uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase) return;  // nothing was shown instead
+  pthread_mutex_lock(&g_dd_mu);
+  if (!g_dd_local_sizes) g_dd_local_sizes = [NSMutableSet set];
+  [g_dd_local_sizes addObject:@(static_cast<long long>(size))];
+  pthread_mutex_unlock(&g_dd_mu);
+}
+
+typedef void (^AssetProgressBlock)(long started, long long received, long long total);
+static void (*orig_asset_set_progress)(id, SEL, id) = nullptr;
+static void hook_asset_set_progress(id self, SEL _cmd, id block) {
+  if (block && orig_asset_set_progress) {
+    AssetProgressBlock report = [(AssetProgressBlock)block copy];
+    AssetProgressBlock filtered = ^(long started, long long received, long long total) {
+      pthread_mutex_lock(&g_dd_mu);
+      bool local = [g_dd_local_sizes containsObject:@(total)];
+      pthread_mutex_unlock(&g_dd_mu);
+      if (!local) report(started, received, total);
+    };
+    orig_asset_set_progress(self, _cmd, filtered);
+    return;
+  }
+  if (orig_asset_set_progress) orig_asset_set_progress(self, _cmd, block);
+}
+
 static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
                                       uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
@@ -4289,6 +4380,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     return true;
   };
   const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  int shown = -1;  // percent last shown in the App Store
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
@@ -4320,7 +4412,12 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       dd_fairplay_track_asset(itemId, bid, assetId);
       if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
                                                         kFairplayPort, assetId];
-      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      const uint64_t size = parse_u64_obj(dict[@"bytes"]);
+      if (shown >= 0) {
+        dd_show_download_progress(bid, 1.0);
+        dd_mute_local_transfer(size);
+      }
+      if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
       if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue];
       return true;
@@ -4332,6 +4429,15 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
       return false;
+    }
+    const uint64_t total = parse_u64_obj(dict[@"source_total"]);
+    if (total > 0) {
+      const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      const int percent = static_cast<int>(received * 100 / total);
+      if (percent != shown) {
+        shown = percent;
+        dd_show_download_progress(bid, static_cast<double>(received) / static_cast<double>(total));
+      }
     }
     usleep(200000);
   }
@@ -6263,6 +6369,9 @@ void install_all_hooks() {
         added += hook_method("FailPurchaseTask", "main", false, (IMP)hook_fail_purchase_main, (IMP*)&orig_fail_purchase_main);
         added += hook_method("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main);
         added += hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main);
+        added += hook_method("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units);
+        added += hook_method("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase);
+        added += hook_method("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress);
         added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);
       }
       added += hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP*)&orig_shim_arrayForKey);
