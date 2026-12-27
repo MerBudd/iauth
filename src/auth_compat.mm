@@ -2526,7 +2526,14 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
                                          bool savedSessionOnly,
                                          NSData* __autoreleasing* outData,
                                          NSDictionary* __autoreleasing* outDict,
+                                         NSArray<NSNumber*>* __autoreleasing* outBundleItems,
                                          NSString* __autoreleasing* outErr);
+static bool acquire_bundle_items(NSArray<NSNumber*>* items, uint64_t dsid, NSString* buyHost,
+                                 NSString* sf, NSString* xtok, NSString* cookieRaw,
+                                 bool autoPurchase, bool savedSessionOnly,
+                                 NSData* __autoreleasing* outData,
+                                 NSDictionary* __autoreleasing* outDict,
+                                 NSString* __autoreleasing* outErr);
 
 static bool is_sign_in_required_buy_response(NSDictionary* pd) {
   if (![pd isKindOfClass:[NSDictionary class]]) return false;
@@ -2953,25 +2960,35 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               NSData* synthData = nil;
               NSDictionary* synthDict = nil;
               NSString* cfgErr = nil;
-              if (request_configurator_acquire(itemId, evid, dsid, hostStrong, sfStrong, xtokStrong,
-                                               ckStrong, autoPurch, savedOnly,
-                                               &synthData, &synthDict, &cfgErr) &&
-                  synthData.length > 0 && synthDict.count > 0) {
+              NSArray<NSNumber*>* bundleItems = nil;
+              bool acquired = request_configurator_acquire(
+                  itemId, evid, dsid, hostStrong, sfStrong, xtokStrong, ckStrong, autoPurch,
+                  savedOnly, &synthData, &synthDict, &bundleItems, &cfgErr);
+              if (!acquired && bundleItems.count > 0) {
+                acquired = acquire_bundle_items(bundleItems, dsid, hostStrong, sfStrong, xtokStrong,
+                                                ckStrong, autoPurch, savedOnly,
+                                                &synthData, &synthDict, &cfgErr);
+              }
+              if (acquired && synthData.length > 0 && synthDict.count > 0) {
                 NSDictionary* bundle = @{@"data": synthData, @"obj": synthDict};
                 if (taskStrong) {
                   objc_setAssociatedObject(taskStrong, &kSynthBuyAssocKey, bundle, OBJC_ASSOCIATION_RETAIN);
                 }
                 NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
                     ? (NSArray*)synthDict[@"songList"] : nil;
-                if (songs.count > 0 && [songs[0] isKindOfClass:[NSDictionary class]]) {
-                  NSDictionary* it0 = (NSDictionary*)songs[0];
+                for (id song in songs) {
+                  if (![song isKindOfClass:[NSDictionary class]]) continue;
+                  NSDictionary* it0 = (NSDictionary*)song;
                   NSDictionary* md = [it0[@"metadata"] isKindOfClass:[NSDictionary class]] ? it0[@"metadata"] : nil;
                   NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
                       ? md[@"softwareVersionBundleId"] : nil;
+                  // A bundle's apps each have their own key; a single app is the one asked for.
+                  uint64_t songItem = bundleItems.count > 0
+                      ? parse_u64_obj(it0[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]) : itemId;
                   NSArray<NSData*>* sinfBlobs = dd_extract_sinfs_array(it0[@"sinfs"]);
                   if (sinfBlobs.count > 0) {
-                    dd_cache_sinf(itemId, bid, sinfBlobs[0]);
-                    dd_cache_sinfs(itemId, bid, sinfBlobs);
+                    dd_cache_sinf(songItem, bid, sinfBlobs[0]);
+                    dd_cache_sinfs(songItem, bid, sinfBlobs);
                   }
                 }
                 logf("Configurator buyProduct fallback OK (%s) item=%llu songs=%lu bytes=%lu",
@@ -3673,9 +3690,11 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
                                          bool savedSessionOnly,
                                          NSData* __autoreleasing* outData,
                                          NSDictionary* __autoreleasing* outDict,
+                                         NSArray<NSNumber*>* __autoreleasing* outBundleItems,
                                          NSString* __autoreleasing* outErr) {
   if (outData) *outData = nil;
   if (outDict) *outDict = nil;
+  if (outBundleItems) *outBundleItems = nil;
   if (outErr) *outErr = nil;
   if (itemId == 0) {
     if (outErr) *outErr = @"missing item_id";
@@ -3712,6 +3731,9 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
       id ej = [NSJSONSerialization JSONObjectWithData:ed options:0 error:nil];
       if ([ej isKindOfClass:[NSDictionary class]] && [ej[@"error"] isKindOfClass:[NSString class]]) {
         errStr = [NSString stringWithFormat:@"HTTP %d (%@)", st, ej[@"error"]];
+        if (outBundleItems && [ej[@"bundle_items"] isKindOfClass:[NSArray class]]) {
+          *outBundleItems = ej[@"bundle_items"];
+        }
       }
     }
     if (outErr) *outErr = errStr;
@@ -3731,6 +3753,44 @@ static bool request_configurator_acquire(uint64_t itemId, uint64_t evid, uint64_
   }
   if (outData) *outData = plistData;
   if (outDict) *outDict = dict;
+  return true;
+}
+
+// Get a bundle's apps one by one and answer with all of them in one reply, the shape Apple's own
+// has for a bundle. An app that can't be had is left out; false only when none could.
+static bool acquire_bundle_items(NSArray<NSNumber*>* items, uint64_t dsid, NSString* buyHost,
+                                 NSString* sf, NSString* xtok, NSString* cookieRaw,
+                                 bool autoPurchase, bool savedSessionOnly,
+                                 NSData* __autoreleasing* outData,
+                                 NSDictionary* __autoreleasing* outDict,
+                                 NSString* __autoreleasing* outErr) {
+  NSMutableDictionary* reply = nil;
+  NSMutableArray* songs = [NSMutableArray array];
+  for (id item in items) {
+    uint64_t itemId = parse_u64_obj(item);
+    if (itemId == 0) continue;
+    NSData* data = nil;
+    NSDictionary* dict = nil;
+    NSString* err = nil;
+    if (!request_configurator_acquire(itemId, 0, dsid, buyHost, sf, xtok, cookieRaw, autoPurchase,
+                                      savedSessionOnly, &data, &dict, nullptr, &err)) {
+      logf("Configurator bundle app miss item=%llu err=%s", static_cast<unsigned long long>(itemId),
+           err.UTF8String ?: "unknown");
+      if (outErr) *outErr = err;
+      if ([err hasPrefix:@"HTTP 401"]) break;  // the session is gone, for the others too
+      continue;
+    }
+    if (!reply) reply = [dict mutableCopy];
+    [songs addObjectsFromArray:dict[@"songList"]];
+  }
+  if (!reply) return false;
+  reply[@"songList"] = songs;
+  NSData* data = [NSPropertyListSerialization dataWithPropertyList:reply
+                                                            format:NSPropertyListXMLFormat_v1_0
+                                                           options:0 error:nil];
+  if (!data.length) return false;
+  if (outData) *outData = data;
+  if (outDict) *outDict = reply;
   return true;
 }
 
@@ -3834,7 +3894,7 @@ static bool dd_fetch_plaintext_ipa(uint64_t itemId, uint64_t evid, uint64_t dsid
     NSDictionary* synthDict = nil;
     NSString* cfgErr = nil;
     if (request_configurator_acquire(itemId, evid, dsid, buyHost, sf, xtok, buyCookieRaw,
-                                     true, false, &synthData, &synthDict, &cfgErr) &&
+                                     true, false, &synthData, &synthDict, nullptr, &cfgErr) &&
         synthData.length > 0) {
       PlaintextAsset cand;
       if (dd_parse_plaintext_plist(synthData, "Configurator-Daemon", cand)) {
@@ -4164,11 +4224,7 @@ static bool dd_same_asset(NSString* a, NSString* b) {
   return ua.path.length > 0 && [ua.path isEqualToString:ub.path] && [ua.host isEqualToString:ub.host];
 }
 
-static void dd_fairplay_prefetch(NSDictionary* buyReply) {
-  if (![buyReply isKindOfClass:[NSDictionary class]]) return;
-  NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
-  if (songs.count != 1 || ![songs[0] isKindOfClass:[NSDictionary class]]) return;
-  NSDictionary* song = (NSDictionary*)songs[0];
+static void dd_fairplay_prefetch_song(NSDictionary* song) {
   if (song[@"dpInfo"] != nil || song[@"dp-info"] != nil) return;
   NSString* url = [song[@"URL"] isKindOfClass:[NSString class]] ? song[@"URL"] : nil;
   NSString* host = url.length ? [NSURL URLWithString:url].host.lowercaseString : nil;
@@ -4218,6 +4274,14 @@ static void dd_fairplay_prefetch(NSDictionary* buyReply) {
            assetId.UTF8String ?: "?");
     }
   });
+}
+
+static void dd_fairplay_prefetch(NSDictionary* buyReply) {
+  if (![buyReply isKindOfClass:[NSDictionary class]]) return;
+  NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
+  // appstored takes the apps of a bundle in an order of its own. One fetched ahead of its turn would
+  // only slow down those the App Store shows as downloading.
+  if (songs.count == 1 && [songs[0] isKindOfClass:[NSDictionary class]]) dd_fairplay_prefetch_song(songs[0]);
 }
 
 // The prefetched asset for this download, if it is still good. It is the caller's from here on.

@@ -9,6 +9,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
 
@@ -1142,6 +1143,45 @@ class AuthState {
     };
   }
 
+  // The apps in an App Store bundle, from its public web page: the catalog lookup above answers
+  // nothing for a bundle. Empty when the item is not a bundle (the page is a 404 then).
+  static std::vector<uint64_t> lookup_bundle_items(uint64_t itemId, const std::string& cc) {
+    std::vector<uint64_t> items;
+    NSString* url = [NSString stringWithFormat:@"https://apps.apple.com/%s/app-bundle/id%llu",
+                     cc.c_str(), static_cast<unsigned long long>(itemId)];
+    HttpResponseEx r = sync_https_request_ex(@"GET", url, @{
+      @"User-Agent": [NSString stringWithUTF8String:kConfiguratorUserAgent],
+      @"Accept": @"text/html",
+    }, nil, true);
+    if (r.status != 200 || r.body.length == 0) return items;
+    NSData* head = [@"id=\"serialized-server-data\">" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData* tail = [@"</script>" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange from = [r.body rangeOfData:head options:0 range:NSMakeRange(0, r.body.length)];
+    if (from.location == NSNotFound) return items;
+    NSUInteger start = NSMaxRange(from);
+    NSRange to = [r.body rangeOfData:tail options:0 range:NSMakeRange(start, r.body.length - start)];
+    if (to.location == NSNotFound) return items;
+    id node = [NSJSONSerialization
+        JSONObjectWithData:[r.body subdataWithRange:NSMakeRange(start, to.location - start)]
+                   options:0 error:nil];
+    auto dict_at = [](id obj, NSString* key) -> id {
+      return [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)obj)[key] : nil;
+    };
+    node = dict_at(node, @"data");
+    if (![node isKindOfClass:[NSArray class]] || [(NSArray*)node count] == 0) return items;
+    node = ((NSArray*)node)[0];
+    for (NSString* key in @[@"data", @"shelfMapping", @"bundleChildren", @"items"]) node = dict_at(node, key);
+    if (![node isKindOfClass:[NSArray class]]) return items;
+    for (id child in (NSArray*)node) {
+      uint64_t child_id = strtoull(plist_scalar_str(dict_at(child, @"adamId")).c_str(), nullptr, 10);
+      if (child_id != 0 && child_id != itemId &&
+          std::find(items.begin(), items.end(), child_id) == items.end()) {
+        items.push_back(child_id);
+      }
+    }
+    return items;
+  }
+
   // Acquire a plaintext universal iOS .ipa + SINF via Apple Configurator protocol:
   //   1) Optional public MDM catalog lookup to resolve externalVersionId
   //   2) DownloadDispatch.woa/wa/ent/download (if 9610 LicenseRequired + auto_purchase ->
@@ -1149,9 +1189,12 @@ class AuthState {
   //      If the requested version is refused (Mac variant), retry with the catalog's iPhone version
   //   3) Fallbacks: volumeStoreDownloadProduct -> DownloadDispatch /r/redownload
   // Returns normalized purchaseSuccess XML plist bytes on HTTP 200.
+  // A bundle has no version of its own to acquire: it fails with the bundle's apps in bundle_out.
   bool configurator_acquire(const std::vector<uint8_t>& body, std::vector<uint8_t>& plist_out,
-                            int* status_out, std::string* err_out, bool* needs_auth_out) {
+                            int* status_out, std::string* err_out, bool* needs_auth_out,
+                            std::vector<uint64_t>* bundle_out) {
     plist_out.clear();
+    bundle_out->clear();
     if (status_out) *status_out = 500;
     if (needs_auth_out) *needs_auth_out = false;
 
@@ -1253,6 +1296,16 @@ class AuthState {
         logf("CFG    MDM lookup item=%llu cc=%s -> evid=%s",
              static_cast<unsigned long long>(itemId), cc.c_str(),
              evid.empty() ? "none" : evid.c_str());
+        if (evid.empty()) {
+          *bundle_out = lookup_bundle_items(itemId, cc);
+          if (!bundle_out->empty()) {
+            logf("CFG    item=%llu is a bundle of %zu apps",
+                 static_cast<unsigned long long>(itemId), bundle_out->size());
+            if (status_out) *status_out = 502;
+            if (err_out) *err_out = "app_bundle";
+            return false;
+          }
+        }
       }
 
       // Generate kbsync bound to store_guid (hw6)
@@ -2439,14 +2492,18 @@ void* handle_http_client(void* arg) {
       int st = 500;
       std::string err;
       bool needs_auth = false;
-      if (g_state->configurator_acquire(req_body, plist, &st, &err, &needs_auth)) {
+      std::vector<uint64_t> bundle;
+      if (g_state->configurator_acquire(req_body, plist, &st, &err, &needs_auth, &bundle)) {
         write_http_response(fd, 200, "OK", "application/x-apple-plist", plist.data(), plist.size());
       } else {
         const char* text = (st == 400) ? "Bad Request" : (st == 401 ? "Unauthorized" : "Bad Gateway");
+        NSMutableArray<NSNumber*>* bundle_items = [NSMutableArray array];
+        for (uint64_t item : bundle) [bundle_items addObject:@(item)];
         write_json(fd, st, text, @{
           @"ok": @NO,
           @"needs_auth": @(needs_auth),
           @"error": [NSString stringWithUTF8String:err.c_str()],
+          @"bundle_items": bundle_items,
         });
       }
     } else {
