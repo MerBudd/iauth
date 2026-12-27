@@ -61,7 +61,7 @@ ANDROID_SERIAL=<device-serial> ./deploy.sh
 ANDROID_SERIAL=<device-serial> ./deploy.sh --no-launch
 ```
 
-`./deploy.sh` pushes the `.deb` to `/data/local/tmp/appleauth.deb`, stops running `dev.idroid.panel` and guest daemons, installs the package offline via `libikernel.so --sileo /var/jb/usr/bin/dpkg --no-triggers -i` (skipping offline `uicache` triggers so the `.wake` FIFO does not block while iDroid is stopped; iDroid re-syncs `/var/jb/Applications/*.app` automatically on boot), verifies `dpkg -s dev.idroid.ext.appleauth`, cleans up temporary files, and relaunches `dev.idroid.panel`.
+`./deploy.sh` pushes the `.deb` to `/data/local/tmp/appleauth.deb`, stops running `dev.idroid.panel` and guest daemons, installs the package offline via `libikernel.so --packages /var/jb/usr/bin/dpkg --no-triggers -i` (`--sileo` instead of `--packages` on iDroid up to 0.12.0; skipping offline `uicache` triggers so the `.wake` FIFO does not block while iDroid is stopped; iDroid re-syncs `/var/jb/Applications/*.app` automatically on boot), verifies `dpkg -s dev.idroid.ext.appleauth`, cleans up temporary files, and relaunches `dev.idroid.panel`.
 
 Alternatively, copy the `.deb` into the device and install it through Sileo or `dpkg -i` inside booted iOS, then reboot iDroid.
 

@@ -72,14 +72,17 @@ RUN_AS_PANEL '
 echo "==> Installing package via guest dpkg..."
 RUN_AS_PANEL '
   set -e
-  mkdir -p files/dev/dpkg files/root/var/jb/tmp
-  cp /data/local/tmp/appleauth.deb files/root/var/jb/tmp/appleauth.deb
+  mkdir -p files/dev/dpkg files/root/private/var/jb/tmp
+  cp /data/local/tmp/appleauth.deb files/root/private/var/jb/tmp/appleauth.deb
   LIB=$(dirname $(pm path dev.idroid.panel | sed s/package://))/lib/arm64
-  "$LIB/libikernel.so" --root files/root --scratch files/dev/dpkg --panel-port 0 --sileo \
+  # Up to 0.12.0, iDroid calls this option --sileo.
+  PACKAGES=--sileo
+  if grep -q -e --packages "$LIB/libikernel.so"; then PACKAGES=--packages; fi
+  "$LIB/libikernel.so" --root files/root --scratch files/dev/dpkg --panel-port 0 $PACKAGES \
     /var/jb/usr/bin/dpkg --no-triggers -i /var/jb/tmp/appleauth.deb
-  "$LIB/libikernel.so" --root files/root --scratch files/dev/dpkg --panel-port 0 --sileo \
+  "$LIB/libikernel.so" --root files/root --scratch files/dev/dpkg --panel-port 0 $PACKAGES \
     /var/jb/usr/bin/dpkg -s dev.idroid.ext.appleauth | grep -E "^(Package|Status|Version):"
-  rm -f files/root/var/jb/tmp/appleauth.deb
+  rm -f files/root/private/var/jb/tmp/appleauth.deb
 '
 $ADB shell rm -f /data/local/tmp/appleauth.deb
 
