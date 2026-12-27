@@ -2710,6 +2710,29 @@ static bool is_mac_build_buy_response(NSDictionary* pd) {
   return [host isEqualToString:@"osxapps.itunes.apple.com"];
 }
 
+// The purchase went through but brings nothing to download. MZBuy answers a free app bundle like this
+// when it sells it to a Mac: the account owns the apps, and appstored has nothing to install.
+static bool is_empty_buy_response(NSDictionary* pd) {
+  if (![pd isKindOfClass:[NSDictionary class]]) return false;
+  if (!pd[@"jingleDocType"] || pd[@"failureType"] || pd[@"dialog"]) return false;
+  id status = pd[@"status"];
+  if (![status respondsToSelector:@selector(integerValue)] || [status integerValue] != 0) return false;
+  for (NSString* key in @[@"songList", @"items"]) {
+    if ([pd[key] isKindOfClass:[NSArray class]] && [(NSArray*)pd[key] count] > 0) return false;
+  }
+  return true;
+}
+
+// An in-app purchase or a subscription has nothing to download either, and rightly so.
+static bool is_in_app_buy_request(id task) {
+  if (![task isKindOfClass:[NSURLSessionTask class]]) return false;
+  NSURLSessionTask* t = (NSURLSessionTask*)task;
+  NSData* body = t.currentRequest.HTTPBody ?: t.originalRequest.HTTPBody;
+  if (body.length == 0) return false;
+  id fields = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
+  return [fields isKindOfClass:[NSDictionary class]] && [fields[@"productType"] isEqual:@"A"];
+}
+
 // "App Not Compatible" is a dead end when all that is missing is the Configurator session. Say so, and
 // where to start one: Apple wants a two-factor code for it, which only the iAuth app can ask for.
 // The iAuth app's own translation of `english`, so the dialog names its section the way the app
@@ -2949,14 +2972,17 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
     //   (b) MZBuy returns fail=2072 ("Sign-In Required") on a free/redownload purchase AND a
     //       Configurator session is already authenticated (avoids Apple's HTTP 429 on rapid
     //       /auth/v1/native/fast re-auth and directly acquires iOS-only apps in one shot), OR
-    //   (c) MZBuy sells the Mac build of an app: the Configurator reply describes the iPhone build.
+    //   (c) MZBuy sells the Mac build of an app: the Configurator reply describes the iPhone build, OR
+    //   (d) MZBuy sells an app bundle but lists none of its apps: get them one by one.
     if (g_is_appstored && dd_is_buy_path(path) &&
         [decodedObj isKindOfClass:[NSDictionary class]]) {
       NSDictionary* decDict = (NSDictionary*)decodedObj;
       bool isIncompat = is_incompatible_buy_response(decDict);
       bool isSignInReq = !isIncompat && is_sign_in_required_buy_response(decDict);
       bool isMacBuild = !isIncompat && !isSignInReq && is_mac_build_buy_response(decDict);
-      if (isIncompat || isSignInReq || isMacBuild) {
+      bool isEmpty = !isIncompat && !isSignInReq && is_empty_buy_response(decDict) &&
+                     !is_in_app_buy_request(task);
+      if (isIncompat || isSignInReq || isMacBuild || isEmpty) {
         uint64_t itemId = 0;
         uint64_t evid = 0;
         uint64_t dsid = 0;
@@ -2967,9 +2993,11 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
         bool isFreeOrRdl = false;
         dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
                                          &cookieRaw, &isFreeOrRdl);
-        if (isMacBuild) evid = 0;  // names the Mac build; the daemon looks up the iPhone one
+        // names the Mac build; the daemon looks up the iPhone one, or a bundle's apps
+        if (isMacBuild || isEmpty) evid = 0;
         if (itemId > 0 && (isIncompat || isMacBuild || isFreeOrRdl)) {
-          const char* reasonTag = isIncompat ? "incompatible" : isMacBuild ? "mac-build" : "signin-2072-free";
+          const char* reasonTag = isIncompat ? "incompatible" : isMacBuild ? "mac-build"
+                                : isEmpty ? "empty" : "signin-2072-free";
           bool savedOnly = isSignInReq;
           bool autoPurch = isFreeOrRdl;
           logf("PurchaseProtoResp %s item=%llu evid=%llu dsid=%llu free=%d host=%s -> Configurator fallback",
@@ -2993,7 +3021,8 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               NSString* cfgErr = nil;
               NSArray<NSNumber*>* bundleItems = nil;
               bool acquired = request_configurator_acquire(
-                  itemId, evid, dsid, hostStrong, sfStrong, xtokStrong, ckStrong, autoPurch,
+                  itemId, evid, dsid, hostStrong, sfStrong, xtokStrong, ckStrong,
+                  autoPurch && !isEmpty,  // this one was just bought; it may be a pre-order
                   savedOnly, &synthData, &synthDict, &bundleItems, &cfgErr);
               if (!acquired && bundleItems.count > 0) {
                 acquired = acquire_bundle_items(bundleItems, dsid, hostStrong, sfStrong, xtokStrong,
