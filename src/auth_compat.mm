@@ -1850,6 +1850,27 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// Names like ICLOUD_UNSUPPORTED_DEVICE in the text of a refusal. Only these are logged: the rest of
+// the text may name the account.
+static NSString* refusal_codes(NSDictionary* body) {
+  static NSRegularExpression* re = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\w.@+-])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![\\w@+-]|\\.\\w)"
+                                                   options:0 error:nil];
+  });
+  NSMutableOrderedSet<NSString*>* codes = [NSMutableOrderedSet orderedSet];
+  for (id key in body) {
+    id value = body[key];
+    if (![value isKindOfClass:[NSString class]]) continue;
+    NSString* text = (NSString*)value;
+    for (NSTextCheckingResult* m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+      if (m.range.length <= 64 && codes.count < 4) [codes addObject:[text substringWithRange:m.range]];
+    }
+  }
+  return codes.count > 0 ? [codes.array componentsJoinedByString:@","] : @"none";
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -1876,18 +1897,22 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* codes = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        bkeys = join_key_names((NSDictionary*)pl);
+        if (httpSt >= 400) codes = refusal_codes((NSDictionary*)pl);
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s codes=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
-         mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
+         mmeErr.UTF8String ?: "none", codes.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
   }
   return ret;
