@@ -2475,6 +2475,7 @@ static bool dd_is_buy_path(NSString* path);
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf);
 static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs);
 static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj);
+static void dd_fairplay_prefetch(NSDictionary* buyReply);
 static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint64_t* evidOut,
                                              uint64_t* dsidOut, NSString* __autoreleasing* hostOut,
                                              NSString* __autoreleasing* sfOut,
@@ -2898,6 +2899,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                      reasonTag, static_cast<unsigned long long>(itemId),
                      static_cast<unsigned long>(songs.count),
                      static_cast<unsigned long>(synthData.length));
+                dd_fairplay_prefetch(synthDict);
                 if (orig_purchase_proto_handle) {
                   orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
                 }
@@ -2920,6 +2922,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       }
     }
 
+    if (g_is_appstored && dd_is_buy_path(path)) dd_fairplay_prefetch(decodedObj);
     if (orig_purchase_proto_handle) orig_purchase_proto_handle(self, _cmd, task, metrics, decodedObj, wrapped);
     return;
   }
@@ -4028,14 +4031,9 @@ static bool dd_fairplay_available(void) {
   return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"available"] boolValue];
 }
 
-// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
-// It returns when the file is ready to be served (or failed); appstored then downloads
-// that local file itself.
-static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
-                                      uint64_t itemId, NSString* bid,
-                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
-  if (!sourceURL.length) return false;
+// Hand the source IPA to the daemon, which starts on it at once. Returns the asset id.
+static NSString* dd_fairplay_queue_asset(NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                         uint64_t itemId, NSString* bid) {
   NSMutableDictionary* req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url": sourceURL,
     @"item_id": [NSString stringWithFormat:@"%llu", static_cast<unsigned long long>(itemId)],
@@ -4058,16 +4056,127 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
                        body.bytes, body.length, &st, resp) ||
       st != 200 || resp.empty()) {
     logf("FairPlay asset queue failed item=%llu status=%d", static_cast<unsigned long long>(itemId), st);
-    return false;
+    return nil;
   }
   NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
   id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
   NSString* assetId = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)obj)[@"id"] : nil;
   if (![assetId isKindOfClass:[NSString class]] || assetId.length == 0) {
     logf("FairPlay asset queue invalid response item=%llu", static_cast<unsigned long long>(itemId));
-    return false;
+    return nil;
   }
+  return assetId;
+}
+
+// Downloads and decryptions started when the purchase was answered, by item id. appstored takes up
+// one app at a time, and only some ten seconds after its purchase, so this time is otherwise lost.
+// The daemon runs four jobs at most: two here leave room for the app appstored is on.
+constexpr NSUInteger kMaxPrefetched = 2;
+// The daemon vouches for a decrypted app for 15 minutes; past this, start over instead.
+constexpr int64_t kPrefetchMaxAgeMs = 10LL * 60LL * 1000LL;
+static NSMutableDictionary<NSNumber*, NSDictionary*>* g_dd_fp_prefetched = nil;
+
+static bool dd_same_asset(NSString* a, NSString* b) {
+  NSURL* ua = a.length ? [NSURL URLWithString:a] : nil;
+  NSURL* ub = b.length ? [NSURL URLWithString:b] : nil;
+  return ua.path.length > 0 && [ua.path isEqualToString:ub.path] && [ua.host isEqualToString:ub.host];
+}
+
+static void dd_fairplay_prefetch(NSDictionary* buyReply) {
+  if (![buyReply isKindOfClass:[NSDictionary class]]) return;
+  NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
+  if (songs.count != 1 || ![songs[0] isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary* song = (NSDictionary*)songs[0];
+  if (song[@"dpInfo"] != nil || song[@"dp-info"] != nil) return;
+  NSString* url = [song[@"URL"] isKindOfClass:[NSString class]] ? song[@"URL"] : nil;
+  NSString* host = url.length ? [NSURL URLWithString:url].host.lowercaseString : nil;
+  if (![host isEqualToString:@"iosapps.itunes.apple.com"]) return;
+  NSDictionary* md = [song[@"metadata"] isKindOfClass:[NSDictionary class]] ? song[@"metadata"] : nil;
+  uint64_t itemId = parse_u64_obj(song[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]);
+  if (itemId == 0) return;
+  NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+      ? md[@"softwareVersionBundleId"] : nil;
+  NSArray<NSData*>* sinfs = dd_extract_sinfs_array(song[@"sinfs"]);
+
+  static dispatch_queue_t queue = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    queue = dispatch_queue_create("dev.idroid.authcompat.prefetch", DISPATCH_QUEUE_SERIAL);
+  });
+  dispatch_async(queue, ^{
+    @autoreleasepool {
+      if (!dd_fairplay_available()) return;
+      const int64_t now = monotonic_ms();
+      NSMutableArray<NSString*>* drop = [NSMutableArray array];
+      bool start = true;
+      pthread_mutex_lock(&g_dd_mu);
+      if (!g_dd_fp_prefetched) g_dd_fp_prefetched = [NSMutableDictionary dictionary];
+      for (NSNumber* key in g_dd_fp_prefetched.allKeys) {
+        NSDictionary* entry = g_dd_fp_prefetched[key];
+        bool stale = now - [entry[@"ms"] longLongValue] > kPrefetchMaxAgeMs;
+        bool sameItem = key.unsignedLongLongValue == itemId;
+        if (!stale && sameItem && dd_same_asset(entry[@"url"], url)) {
+          start = false;
+        } else if (stale || sameItem) {
+          [drop addObject:entry[@"id"]];
+          [g_dd_fp_prefetched removeObjectForKey:key];
+        }
+      }
+      if (g_dd_fp_prefetched.count >= kMaxPrefetched) start = false;
+      pthread_mutex_unlock(&g_dd_mu);
+      for (NSString* old in drop) dd_fairplay_remove_asset_id(old);
+      if (!start) return;
+
+      NSString* assetId = dd_fairplay_queue_asset(url, sinfs, itemId, bid);
+      if (!assetId) return;
+      pthread_mutex_lock(&g_dd_mu);
+      g_dd_fp_prefetched[@(itemId)] = @{@"id": assetId, @"url": url, @"ms": @(now)};
+      pthread_mutex_unlock(&g_dd_mu);
+      logf("FairPlay asset prefetch item=%llu id=%s", static_cast<unsigned long long>(itemId),
+           assetId.UTF8String ?: "?");
+    }
+  });
+}
+
+// The prefetched asset for this download, if it is still good. It is the caller's from here on.
+static NSString* dd_fairplay_take_prefetched(uint64_t itemId, NSString* sourceURL) {
+  pthread_mutex_lock(&g_dd_mu);
+  NSDictionary* entry = g_dd_fp_prefetched[@(itemId)];
+  if (entry) [g_dd_fp_prefetched removeObjectForKey:@(itemId)];
+  pthread_mutex_unlock(&g_dd_mu);
+  if (!entry) return nil;
+  if (monotonic_ms() - [entry[@"ms"] longLongValue] <= kPrefetchMaxAgeMs &&
+      dd_same_asset(entry[@"url"], sourceURL)) {
+    return entry[@"id"];
+  }
+  dd_fairplay_remove_asset_id(entry[@"id"]);
+  return nil;
+}
+
+// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
+// It returns when the file is ready to be served (or failed); appstored then downloads
+// that local file itself.
+static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                      uint64_t itemId, NSString* bid,
+                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
+                                      bool* outPlaintextVerified, bool* outPassthrough) {
+  if (!sourceURL.length) return false;
+  NSString* assetId = dd_fairplay_take_prefetched(itemId, sourceURL);
+  bool prefetched = assetId != nil;
+  if (!assetId) assetId = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+  if (!assetId) return false;
   NSString* statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
+  // A prefetch that went wrong must not cost the download its own attempt.
+  auto requeue = [&]() -> bool {
+    if (!prefetched) return false;
+    prefetched = false;
+    dd_fairplay_remove_asset_id(assetId);
+    NSString* fresh = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+    if (!fresh) return false;
+    assetId = fresh;
+    statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
+    return true;
+  };
   const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
@@ -4088,6 +4197,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     if (!local_http_port(kFairplayPort, "GET", statusPath.UTF8String, nullptr, nullptr, 0, &sst, sr) ||
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
+      if (requeue()) continue;
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4108,6 +4218,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       NSString* err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
            err.UTF8String ?: "?");
+      if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
       return false;
     }
