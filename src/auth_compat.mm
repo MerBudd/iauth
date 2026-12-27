@@ -5979,10 +5979,41 @@ static id hook_acd_moc(id self, SEL _cmd) {
   return ctx;
 }
 
+// The App Store sometimes goes blank and loads its page again, right after a sign-in for a purchase.
+// Record the two things that could make it: the account's storefront changing (or going missing, when
+// the fallback below stands in for it), and the account store reporting a change.
+static void trace_app_store_storefront(id storefront) {
+  if (!g_is_appstore) return;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static NSString* last = nil;
+  static int changes = 0;
+  NSString* now = [storefront isKindOfClass:[NSString class]] ? [(NSString*)storefront copy] : @"none";
+  NSString* before = nil;
+  pthread_mutex_lock(&mu);
+  if (![now isEqualToString:last] && changes < 60) {
+    ++changes;
+    before = last ?: @"unset";
+    last = now;
+  }
+  pthread_mutex_unlock(&mu);
+  if (before) logf("AppStore account storefront %s -> %s", before.UTF8String ?: "?", now.UTF8String ?: "?");
+}
+
+static void trace_app_store_account_changes() {
+  static std::atomic<int> count{0};
+  [NSNotificationCenter.defaultCenter addObserverForName:@"ACAccountStoreDidChangeNotification"
+                                                  object:nil queue:nil
+                                              usingBlock:^(NSNotification* note) {
+    int n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 60) logf("AppStore account store changed #%d keys=[%s]", n, join_key_names(note.userInfo).UTF8String ?: "none");
+  }];
+}
+
 // Storefront fallback getters (only when orig returns nil!)
 static id (*orig_ams_storefront)(id, SEL) = nullptr;
 static id hook_ams_storefront(id self, SEL _cmd) {
   id was = orig_ams_storefront ? orig_ams_storefront(self, _cmd) : nil;
+  trace_app_store_storefront(was);
   return was ?: g_storefront;
 }
 
@@ -7104,6 +7135,7 @@ static void auth_compat_init(void) {
   }
 
   install_all_hooks();
+  if (g_is_appstore) trace_app_store_account_changes();
   if (!g_is_mad) {
     hook_method("NSBundle", "load", false, (IMP)hook_bundle_load, (IMP*)&orig_bundle_load);
     hook_method("NSBundle", "loadAndReturnError:", false, (IMP)hook_bundle_load_err, (IMP*)&orig_bundle_load_err);
