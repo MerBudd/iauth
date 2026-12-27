@@ -73,4 +73,4 @@
 "Erase Failed" = "清除失败";
 "OK" = "好";
 "Sign In with iAuth" = "需要在 iAuth 中登录";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "此 App 未向 Mac 提供。请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载。";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载此 App。";

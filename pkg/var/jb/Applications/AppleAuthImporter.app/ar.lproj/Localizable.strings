@@ -73,4 +73,4 @@
 "Erase Failed" = "فشل المسح";
 "OK" = "موافق";
 "Sign In with iAuth" = "تسجيل الدخول باستخدام iAuth";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "هذا التطبيق غير متاح على أجهزة Mac. افتح تطبيق iAuth، وسجّل الدخول ضمن \"تطبيقات iPhone فقط\"، ثم نزّله مجددًا.";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "افتح تطبيق iAuth، وسجّل الدخول ضمن \"تطبيقات iPhone فقط\"، ثم نزّل هذا التطبيق مجددًا.";

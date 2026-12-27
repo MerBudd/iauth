@@ -73,4 +73,4 @@
 "Erase Failed" = "消去できませんでした";
 "OK" = "OK";
 "Sign In with iAuth" = "iAuthでサインイン";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "このAppはMac向けに提供されていません。iAuth Appを開き、“iPhone専用App”でサインインしてから、もう一度ダウンロードしてください。";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "iAuth Appを開き、“iPhone専用App”でサインインしてから、このAppをもう一度ダウンロードしてください。";

@@ -73,4 +73,4 @@
 "Erase Failed" = "Не вдалося стерти";
 "OK" = "OK";
 "Sign In with iAuth" = "Увійдіть через iAuth";
-"This app isn't offered on Macs. Open the iAuth app, sign in under “iPhone-only apps”, then download it again." = "Ця програма не пропонується на Mac. Відкрийте програму iAuth, увійдіть у розділі «Програми лише для iPhone», а потім завантажте її знову.";
+"Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "Відкрийте програму iAuth, увійдіть у розділі «Програми лише для iPhone», а потім завантажте цю програму знову.";
