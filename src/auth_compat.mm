@@ -3996,8 +3996,10 @@ static NSString* dd_fairplay_queue_asset(NSString* sourceURL, NSArray<NSData*>* 
 
 // Downloads and decryptions started when the purchase was answered, by item id. appstored takes up
 // one app at a time, and only some ten seconds after its purchase, so this time is otherwise lost.
-// The daemon runs four jobs at most: two here leave room for the app appstored is on.
-constexpr NSUInteger kMaxPrefetched = 2;
+// The daemon runs four jobs at most (kMaxRunningJobs): the apps appstored is on, as many as the App
+// Store downloads at a time, and one that was just bought.
+constexpr long kMaxPreparing = 3;
+constexpr NSUInteger kMaxPrefetched = 1;
 // The daemon vouches for a decrypted app for 15 minutes; past this, start over instead.
 constexpr int64_t kPrefetchMaxAgeMs = 10LL * 60LL * 1000LL;
 static NSMutableDictionary<NSNumber*, NSDictionary*>* g_dd_fp_prefetched = nil;
@@ -4453,10 +4455,9 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     orig_app_dl_main(self, _cmd, handler);
     return;
   }
-  // With the prefetched ones, no more than the daemon takes at once (kMaxRunningJobs).
   static dispatch_semaphore_t preparing = nil;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(2); });
+  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(kMaxPreparing); });
 
   void (^finish)(NSError*) = [handler copy];
   dd_add_waiting_download(queue, 1);
