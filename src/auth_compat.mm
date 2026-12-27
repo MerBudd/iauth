@@ -2232,6 +2232,48 @@ static NSString* const kMacStoreUA =
 static NSString* const kMacStoreBuyUA =
     @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 26.6; 25F84) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
 
+// MZBuy answers HTTP 500 when an app that has both a Mac and an iPhone build is got for the first time,
+// yet the account owns it from then on. The purchase is then repeated, as the download of an owned app.
+static pthread_mutex_t g_redownload_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSNumber*, NSNumber*>* g_redownload_since = nil;  // item -> monotonic_ms
+
+// False when the item was already repeated a moment ago, so that a lasting error reaches the App Store.
+static bool begin_redownload(uint64_t item) {
+  const int64_t now = monotonic_ms();
+  pthread_mutex_lock(&g_redownload_mu);
+  if (!g_redownload_since) g_redownload_since = [NSMutableDictionary dictionary];
+  NSNumber* since = g_redownload_since[@(item)];
+  const bool fresh = !since || now - since.longLongValue > 30000LL;
+  if (fresh) g_redownload_since[@(item)] = @(now);
+  pthread_mutex_unlock(&g_redownload_mu);
+  return fresh;
+}
+
+static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
+  NSData* body = req.HTTPBody;
+  if (body.length == 0) return;
+  NSPropertyListFormat format = NSPropertyListXMLFormat_v1_0;
+  id fields = [NSPropertyListSerialization propertyListWithData:body options:0 format:&format error:nil];
+  if (![fields isKindOfClass:[NSDictionary class]] || ![fields[@"pricingParameters"] isEqual:@"STDQ"]) return;
+  id item = fields[@"salableAdamId"];
+  if (![item respondsToSelector:@selector(longLongValue)]) return;
+  pthread_mutex_lock(&g_redownload_mu);
+  NSNumber* since = g_redownload_since[@([item longLongValue])];
+  pthread_mutex_unlock(&g_redownload_mu);
+  if (!since || monotonic_ms() - since.longLongValue > 30000LL) return;
+  NSMutableDictionary* changed = [(NSDictionary*)fields mutableCopy];
+  changed[@"pricingParameters"] = @"STDRDL";
+  [changed removeObjectForKey:@"appExtVrsId"];  // the App Store names no version for an owned app
+  NSData* data = [NSPropertyListSerialization dataWithPropertyList:changed format:format options:0 error:nil];
+  if (data.length == 0) return;
+  req.HTTPBody = data;
+  if ([req valueForHTTPHeaderField:@"Content-Length"]) {
+    [req setValue:[NSString stringWithFormat:@"%lu", static_cast<unsigned long>(data.length)]
+        forHTTPHeaderField:@"Content-Length"];
+  }
+  logf("rewrite buyProduct item=%lld as a redownload", [item longLongValue]);
+}
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2257,6 +2299,7 @@ static id rewrite_store_request(id req) {
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
     logf("rewrite POST %s User-Agent -> MacAppStore (dt:1)", path.UTF8String ?: "/");
+    rewrite_buy_as_redownload(mreq);
     return mreq;
   }
 
@@ -2988,6 +3031,32 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
            describe_error_brief(aerr).UTF8String ?: "nil:0");
       origComp(urlAction);
     };
+
+    if (g_is_appstored && dd_is_buy_path(path) && httpSt == 500 &&
+        ![decodedObj isKindOfClass:[NSDictionary class]]) {
+      uint64_t itemId = 0;
+      uint64_t evid = 0;
+      uint64_t dsid = 0;
+      NSString* buyHost = nil;
+      NSString* sf = nil;
+      NSString* xtok = nil;
+      NSString* cookieRaw = nil;
+      bool isFreeOrRdl = false;
+      dd_extract_buy_context_from_task(task, &itemId, &evid, &dsid, &buyHost, &sf, &xtok,
+                                       &cookieRaw, &isFreeOrRdl);
+      Class actionClass = objc_getClass("AMSURLAction");
+      SEL retrySel = sel_registerName("retryAction");
+      if (itemId > 0 && isFreeOrRdl && [(id)actionClass respondsToSelector:retrySel] &&
+          begin_redownload(itemId)) {
+        logf("PurchaseProtoResp server error on a free purchase item=%llu: repeating it as a redownload",
+             static_cast<unsigned long long>(itemId));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          wrapped(((id (*)(id, SEL))objc_msgSend)((id)actionClass, retrySel));
+        });
+        return;
+      }
+    }
 
     // Route buyProduct through idroid-anisetted's Apple Configurator channel when:
     //   (a) MZBuy under MacAppStore (dt:1) rejects an iOS-only app as "App Not Compatible", OR
