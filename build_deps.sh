@@ -263,6 +263,8 @@ with tempfile.TemporaryDirectory(prefix="unicorn-ios-arm64-", dir=build_root) as
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_SYSTEM_NAME=Darwin",
         f"-DCMAKE_C_COMPILER={wrapper}",
+        # Otherwise CMake takes the macOS SDK from SDKROOT, which Xcode's own python3 sets.
+        f"-DCMAKE_OSX_SYSROOT={sdk}",
         "-DBUILD_SHARED_LIBS=OFF",
         "-DUNICORN_BUILD_TESTS=OFF",
         "-DUNICORN_INSTALL=OFF",
