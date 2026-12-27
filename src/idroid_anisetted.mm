@@ -10,8 +10,6 @@
 #include <apple_auth/core.hpp>
 #include <apple_auth/store_core.hpp>
 
-#include "daemon_accept.h"
-
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -2531,7 +2529,7 @@ int main(int argc, char** argv) {
     }
 
     while (!g_stop.load()) {
-      int cfd = daemon_accept(srv);
+      int cfd = accept(srv, nullptr, nullptr);
       if (cfd < 0) {
         if (errno == EINTR) continue;
         usleep(50000);

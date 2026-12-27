@@ -24,7 +24,6 @@
 #include "core/error.h"
 #include "core/http.h"
 #include "core/operation.h"
-#include "daemon_accept.h"
 #include "emu/unicorn_engine.h"
 #include "sap/machimage.h"
 #include "sap/sap_machine.h"
@@ -1559,7 +1558,7 @@ int main(int argc, char** argv) {
     }
 
     while (!g_stop.load()) {
-      int cfd = daemon_accept(srv);
+      int cfd = accept(srv, nullptr, nullptr);
       if (cfd < 0) {
         if (errno == EINTR) continue;
         usleep(50000);

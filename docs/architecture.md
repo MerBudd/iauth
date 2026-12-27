@@ -71,7 +71,6 @@ iauth/
 │   ├── idroid_anisetted.mm       # Local Anisette / AMD / MD / KBSYNC / SAP-200 daemon (arm64e)
 │   ├── idroid_nacd.mm            # Standalone on-device Absinthe/NAC daemon (arm64 + Unicorn ARM64 + AppleAccount 26A434)
 │   ├── idroid_fairplayd.mm       # Offline FairPlay IPA decrypt daemon (arm64, user-imported authorization)
-│   ├── daemon_accept.h           # accept() shared by the three daemons (non-cancelable variant)
 │   ├── idroid_importer.m         # UIKit iAuth import app (arm64e)
 │   ├── tweak_inject.mm           # Rootless loader + DYLD_INTERPOSE (Keychain & FairPlay guard)
 │   ├── auth_compat.mm            # AuthKit / AA / CDP / MAD / AMS / Store ObjC compatibility tweak
