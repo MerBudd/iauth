@@ -2682,7 +2682,16 @@ static id ask_for_configurator_sign_in(id response) {
   return copy;
 }
 
-// Schedule Configurator session bootstrap AFTER /auth/v1/native/fast succeeds (avoids HTTP 429 race).
+// True when Apple turned the password check away without judging the password: rate limit or outage.
+static bool store_auth_was_throttled(id error) {
+  if (![error isKindOfClass:[NSError class]]) return false;
+  id status = ((NSError*)error).userInfo[@"AMSStatusCode"];
+  if (![status respondsToSelector:@selector(integerValue)]) return false;
+  long http = static_cast<long>([status integerValue]);
+  return http == 429 || http == 503;
+}
+
+// Schedule Configurator session bootstrap AFTER /auth/v1/native/fast has answered (avoids HTTP 429 race).
 static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
   if (!jbody.length) return;
   int64_t now = monotonic_ms();
@@ -5249,6 +5258,12 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
              custMsg ? custMsg.UTF8String : "none",
              dlgTitle ? without_buy_account_name(dlgTitle).UTF8String : "none",
              errDom.UTF8String ?: "nil", errCode, errHttp, errDesc.UTF8String ?: "nil");
+      }
+      if (cfgAuthCopy.length > 0 && store_auth_was_throttled(error)) {
+        // The purchase fails, but the Configurator channel signs in elsewhere and may still be open.
+        // With a session there, the next tap on Get is served by the signin-2072-free fallback.
+        logf("StoreAuth throttled: starting the Configurator session with this sign-in");
+        schedule_configurator_bootstrap(cfgAuthCopy, nil);
       }
       if (cfgAuthCopy.length > 0 && !error && result &&
           [result respondsToSelector:@selector(response)] &&
