@@ -15,6 +15,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -895,10 +896,17 @@ class AuthState {
   NSDictionary* configurator_status() {
     std::lock_guard<std::mutex> lk(mu_);
     bool ok = cfg_session_.valid();
+    // Seconds since the sign-in; -1 without one, or if it was made before this daemon started.
+    long long age = -1;
+    if (ok && cfg_signed_in_at_ != std::chrono::steady_clock::time_point{}) {
+      age = std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::steady_clock::now() - cfg_signed_in_at_).count();
+    }
     return @{
       @"ok": @YES,
       @"authenticated": @(ok),
       @"authenticating": @(cfg_auth_running_.load() > 0),
+      @"age": @(age),
       @"dsid": [NSString stringWithUTF8String:cfg_session_.dsid.c_str()],
       @"pod": [NSString stringWithUTF8String:cfg_session_.pod.c_str()],
       @"storefront": [NSString stringWithUTF8String:cfg_session_.storefront.c_str()],
@@ -908,9 +916,12 @@ class AuthState {
     };
   }
 
-  void erase_configurator_session() {
+  // With `rejected_token`, only the session that token belongs to: a new one may have been saved since.
+  void erase_configurator_session(const std::string& rejected_token = {}) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!rejected_token.empty() && cfg_session_.password_token != rejected_token) return;
     cfg_session_ = ConfiguratorSession{};
+    cfg_signed_in_at_ = {};
     cfg_sap_.reset();
     unlink(configurator_session_path().c_str());
     logf("CFG    erased Configurator session");
@@ -1120,6 +1131,7 @@ class AuthState {
       {
         std::lock_guard<std::mutex> lk(mu_);
         cfg_session_ = sess;
+        cfg_signed_in_at_ = std::chrono::steady_clock::now();
         save_configurator_session_locked();
       }
       logf("CFG    authenticated Configurator session dsid=%s pod=%s sf=%s cookies=%zu tok=%zu",
@@ -1560,7 +1572,7 @@ class AuthState {
         lastErr = "auth failed (" + failCode + ")";
         if (cred.is_saved) {
           logf("CFG    saved Configurator token rejected (%s); clearing", failCode.c_str());
-          erase_configurator_session();
+          erase_configurator_session(cred.token);
         }
         continue;
       }
@@ -2231,6 +2243,7 @@ class AuthState {
   std::unique_ptr<apple_auth::SapSession> cfg_sap_;
   std::atomic<int> cfg_auth_running_{0};
   ConfiguratorSession cfg_session_;
+  std::chrono::steady_clock::time_point cfg_signed_in_at_{};
   StoreProvSlot store_prov_slots_[kMaxProvSlots];
   uint32_t next_prov_sid_ = 0;
   uint64_t gsa_hits_ = 0;
