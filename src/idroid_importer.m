@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // iAuth authorization importer: a small standalone UIKit app in
-// /var/jb/Applications.  It lets the user pick a FairPlay authorization file
+// the bootstrap's /Applications.  It lets the user pick a FairPlay authorization file
 // (.fpauth or 16-byte credential) via an in-process file browser (or "Open in
 // iAuth" from Files) and POSTs the bytes to the idroid-fairplayd loopback API
 // (127.0.0.1:6968); the root daemon owns the private key files and the actual
@@ -15,6 +15,7 @@
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import "jbroot.h"
 
 static NSString *const kIDroidFairPlayService = @"http://127.0.0.1:6968";
 static NSString *const kIDroidStoreService = @"http://127.0.0.1:6969";
@@ -40,6 +41,16 @@ static NSString *IDroidUnreachableText(NSString *service) {
 
 static NSString *IDroidNotRunningText(NSString *service) {
   return [NSString stringWithFormat:IDroidText(@"Make sure %@ is running."), service];
+}
+
+// The bootstrap's temporary directory: /var/jb/tmp, or the one in RootHide's root.
+static NSString *IDroidBootstrapTmp(void) {
+  static NSString *path = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    path = @(idroid_jbpath("/tmp"));
+  });
+  return path;
 }
 
 static UILabel *IDroidMakeLabel(NSString *text, UIFont *font, UIColor *color) {
@@ -234,7 +245,8 @@ static NSArray<IDroidBrowseLocation *> *IDroidDiscoverLocations(void) {
               @"arrow.left.arrow.right.square", NO, NO);
   addLocation(IDroidText(@"Downloads"), @"/var/mobile/Downloads", @"/private/var/mobile/Downloads", @"arrow.down.circle", NO, NO);
   addLocation(IDroidText(@"Documents"), @"/var/mobile/Documents", @"/private/var/mobile/Documents", @"doc.on.doc", NO, NO);
-  addLocation(IDroidText(@"Temporary Files"), @"/var/jb/tmp", @"/var/jb/tmp", @"terminal", NO, YES);
+  NSString *jbTmp = IDroidBootstrapTmp();
+  addLocation(IDroidText(@"Temporary Files"), jbTmp, jbTmp, @"terminal", NO, YES);
   addLocation(IDroidText(@"System Temporary Files"), @"/private/tmp", @"/private/tmp", @"folder", NO, YES);
 
   return locations;
@@ -636,7 +648,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 
   cell.textLabel.text = IDroidText(@"Enter File Path");
   cell.detailTextLabel.text = [NSString stringWithFormat:IDroidText(@"For example: %@"),
-                                                         @"/var/jb/tmp/authorization.fpauth"];
+                                                         @"/var/mobile/Downloads/authorization.fpauth"];
   cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
   cell.imageView.image = [UIImage systemImageNamed:@"pencil.and.ellipsis.rectangle"];
   cell.imageView.tintColor = [UIColor systemBlueColor];
@@ -677,7 +689,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
                                           message:IDroidText(@"Enter the full path of a .fpauth file or a 16-byte key on this device.")
                                    preferredStyle:UIAlertControllerStyleAlert];
   [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-    textField.placeholder = @"/var/jb/tmp/authorization.fpauth";
+    textField.placeholder = @"/var/mobile/Downloads/authorization.fpauth";
     textField.autocorrectionType = UITextAutocorrectionTypeNo;
     textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     textField.clearButtonMode = UITextFieldViewModeWhileEditing;
