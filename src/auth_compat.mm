@@ -2734,6 +2734,10 @@ static bool store_password_just_entered() {
 // How long accountsd waits after the App Store's password check before it signs in as Configurator.
 constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
 
+// Apple stops accepting purchases from a Configurator session some time after its sign-in. In the logs it
+// took them for up to 10 minutes and refused them after 23, so an older one is renewed when it can be.
+constexpr long long kConfiguratorSessionFreshSec = 600;
+
 // GET /v1/configurator/status, true only when the daemon answers that there is no session.
 static bool configurator_signed_out() {
   int st = 0;
@@ -2868,9 +2872,11 @@ static void schedule_configurator_bootstrap(NSData* jbody, NSString* dsidStr) {
                                                 options:0 error:nil];
         if ([sj isKindOfClass:[NSDictionary class]] && [sj[@"authenticated"] boolValue]) {
           NSString* curDsid = [sj[@"dsid"] isKindOfClass:[NSString class]] ? sj[@"dsid"] : @"";
-          if (dsidCopy.length == 0 || [curDsid isEqualToString:dsidCopy]) {
-            logf("Configurator bootstrap skipped (already authenticated dsid=%s)",
-                 curDsid.UTF8String ?: "?");
+          id ageObj = sj[@"age"];
+          const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+          if ((dsidCopy.length == 0 || [curDsid isEqualToString:dsidCopy]) &&
+              age >= 0 && age < kConfiguratorSessionFreshSec) {
+            logf("Configurator bootstrap skipped (signed in %llds ago)", age);
             return;
           }
         }
