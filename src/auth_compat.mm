@@ -5960,23 +5960,25 @@ void install_all_hooks() {
     added += hook_method("SSVFairPlaySAPSession", "signData:completionBlock:", false, (IMP)hook_ssv_sign_comp, (IMP*)&orig_ssv_sign_comp);
     added += hook_method("SSVFairPlaySAPSession", "primed", false, (IMP)hook_ssv_primed, nullptr);
 
-    // AMSAnisette & AMSAnisetteProvisionTask (skip in Preferences)
-    if (!g_is_preferences) {
-      added += hook_method("AMSAnisette", "_headersForRequest:account:type:", true, (IMP)hook_ams_anisette_ihdrs, (IMP*)&orig_ams_anisette_ihdrs);
-      added += hook_method("AMSAnisette", "handleResponse:type:bag:account:", true, (IMP)hook_ams_ani_handle_resp, (IMP*)&orig_ams_ani_handle_resp);
-      added += hook_method("AMSAnisette", "_handleActionName:actionData:account:type:bag:", true, (IMP)hook_ams_ani_handle_action, (IMP*)&orig_ams_ani_handle_action);
-      added += hook_method("AMSAnisette", "_eraseProvisioningForType:account:", true, (IMP)hook_ams_ani_erase, (IMP*)&orig_ams_ani_erase);
-      added += hook_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:", true, (IMP)hook_ams_ani_sync, (IMP*)&orig_ams_ani_sync);
-      added += hook_method("AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:", false, (IMP)hook_ams_prov_start, (IMP*)&orig_ams_prov_start);
-      added += hook_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:", false, (IMP)hook_ams_prov_finish, (IMP*)&orig_ams_prov_finish);
-    }
-
     // AMSKeybag KBSYNC
     added += hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:error:", false, (IMP)hook_kb_sync_acct, (IMP*)&orig_kb_sync_acct);
     added += hook_method("AMSKeybag", "keybagSyncData:transactionType:outError:", false, (IMP)hook_kb_sync_legacy, (IMP*)&orig_kb_sync_legacy);
     added += hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:errorForSwift:", false, (IMP)hook_kb_sync_swift, (IMP*)&orig_kb_sync_swift);
     added += hook_method("AMSKeybag", "importKeybagWithData:error:", false, (IMP)hook_kb_import, nullptr);
     added += hook_method("AMSKeybag", "importKeybagData:outError:", false, (IMP)hook_kb_import, nullptr);
+  }
+
+  // Apple checks the device with these headers before it answers a store account request. Settings
+  // needs them too: without them its Media & Purchases page is asked to set the device up again,
+  // which iOS can't do here (AMSErrorDomain 307), so the page fails without asking for the password.
+  if (g_is_store_proc || g_is_preferences) {
+    added += hook_method("AMSAnisette", "_headersForRequest:account:type:", true, (IMP)hook_ams_anisette_ihdrs, (IMP*)&orig_ams_anisette_ihdrs);
+    added += hook_method("AMSAnisette", "handleResponse:type:bag:account:", true, (IMP)hook_ams_ani_handle_resp, (IMP*)&orig_ams_ani_handle_resp);
+    added += hook_method("AMSAnisette", "_handleActionName:actionData:account:type:bag:", true, (IMP)hook_ams_ani_handle_action, (IMP*)&orig_ams_ani_handle_action);
+    added += hook_method("AMSAnisette", "_eraseProvisioningForType:account:", true, (IMP)hook_ams_ani_erase, (IMP*)&orig_ams_ani_erase);
+    added += hook_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:", true, (IMP)hook_ams_ani_sync, (IMP*)&orig_ams_ani_sync);
+    added += hook_method("AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:", false, (IMP)hook_ams_prov_start, (IMP*)&orig_ams_prov_start);
+    added += hook_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:", false, (IMP)hook_ams_prov_finish, (IMP*)&orig_ams_prov_finish);
   }
 
   if (g_is_installd) {
