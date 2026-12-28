@@ -2632,7 +2632,9 @@ static bool is_sign_in_required_buy_response(NSDictionary* pd) {
                 : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
   if (list.count > 0) return false;
   id ft = pd[@"failureType"];
-  return [ft respondsToSelector:@selector(integerValue)] && [ft integerValue] == 2072;
+  // Apple sends either one with the same dialog. When it picks which is not known.
+  const long type = [ft respondsToSelector:@selector(integerValue)] ? static_cast<long>([ft integerValue]) : 0;
+  return type == 2071 || type == 2072;
 }
 
 static bool str_contains_any_ci(NSString* s, NSArray<NSString*>* needles) {
