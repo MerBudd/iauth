@@ -1209,11 +1209,21 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-// Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
-// requests have been answered from that since.
+// Under the mutex, for each account: when it was last renewed (monotonic ms), how many further
+// requests have been answered from that since, and for how long (ms) they are.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
 constexpr int64_t kRenewFreshMs = 60000;
+constexpr int64_t kRenewFreshMaxMs = 15 * 60000;
 constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
+
+// How long background requests are answered from a renewal made at `now`. cloudd can ask again after every
+// successful one, and each is a full sign-in at Apple, so the time doubles while that goes on.
+static int64_t next_renew_fresh_ms(int64_t last, int64_t fresh, int64_t now) {
+  const int64_t gap = now - last;
+  if (gap < fresh) return fresh;  // the same renewal reported to another client, or one from Settings
+  if (gap >= 2 * fresh) return kRenewFreshMs;
+  return fresh * 2 < kRenewFreshMaxMs ? fresh * 2 : kRenewFreshMaxMs;
+}
 
 static NSString* acct_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
@@ -1271,9 +1281,9 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
     if (!is_interactive) {
       pthread_mutex_lock(&g_aa_renew_mu);
       NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
+      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < last[2].longLongValue;
       long long answers = recent ? last[1].longLongValue + 1 : 0;
-      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers), last[2] ];
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
@@ -1304,7 +1314,14 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         pthread_mutex_lock(&g_aa_renew_mu);
         if (acctIdent) {
           if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-          g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
+          NSArray<NSNumber*>* last = g_aa_renewed[acctIdent];
+          const int64_t now = monotonic_ms();
+          const int64_t fresh = last ? next_renew_fresh_ms(last[0].longLongValue, last[2].longLongValue, now)
+                                     : kRenewFreshMs;
+          if (last && fresh > last[2].longLongValue) {
+            logf("ACD renewals of one account keep coming: next in %llds or later", static_cast<long long>(fresh / 1000));
+          }
+          g_aa_renewed[acctIdent] = @[ @(now), @0, @(fresh) ];
         }
         pthread_mutex_unlock(&g_aa_renew_mu);
       }
