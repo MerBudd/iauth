@@ -39,6 +39,28 @@
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
 @end
 
+// Stands in for the IXAppInstallCoordinator that AppInstallObserver reads the bundle ID from.
+@interface IDroidProgressCoordinator : NSObject
+@property (nonatomic, copy) NSString* bundleID;
+@property (nonatomic, strong) NSUUID* uniqueIdentifier;
+@end
+@implementation IDroidProgressCoordinator
+@end
+
+// The parts of IXAppInstallCoordinator and IXPromisedStreamingZipTransfer used below.
+@protocol IDroidInstallCoordinator
+- (BOOL)hasAppAssetPromise;
+- (BOOL)setAppAssetPromise:(id)promise error:(NSError* __autoreleasing*)error;
+@end
+@protocol IDroidZipPromise
+- (instancetype)initWithName:(NSString*)name
+                      client:(unsigned long long)client
+         streamingZipOptions:(NSDictionary*)options
+                 archiveSize:(unsigned long long)archiveSize
+             diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
+- (void)setPercentComplete:(double)fraction;
+@end
+
 @implementation IDroidNoRedirectDelegate
 - (void)URLSession:(NSURLSession*)session
               task:(NSURLSessionTask*)task
@@ -2432,6 +2454,7 @@ static bool dd_is_buy_path(NSString* path);
 static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf);
 static void dd_cache_sinfs(uint64_t itemId, NSString* bid, NSArray<NSData*>* sinfs);
 static NSArray<NSData*>* dd_extract_sinfs_array(id sinfsObj);
+static void dd_fairplay_prefetch(NSDictionary* buyReply);
 static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint64_t* evidOut,
                                              uint64_t* dsidOut, NSString* __autoreleasing* hostOut,
                                              NSString* __autoreleasing* sfOut,
@@ -2862,6 +2885,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                      reasonTag, static_cast<unsigned long long>(itemId),
                      static_cast<unsigned long>(songs.count),
                      static_cast<unsigned long>(synthData.length));
+                dd_fairplay_prefetch(synthDict);
                 if (orig_purchase_proto_handle) {
                   orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
                 }
@@ -2884,6 +2908,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       }
     }
 
+    if (g_is_appstored && dd_is_buy_path(path)) dd_fairplay_prefetch(decodedObj);
     if (orig_purchase_proto_handle) orig_purchase_proto_handle(self, _cmd, task, metrics, decodedObj, wrapped);
     return;
   }
@@ -3993,14 +4018,9 @@ static bool dd_fairplay_available(void) {
   return [obj isKindOfClass:[NSDictionary class]] && [((NSDictionary*)obj)[@"available"] boolValue];
 }
 
-// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
-// It returns when the file is ready to be served (or failed); appstored then downloads
-// that local file itself.
-static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
-                                      uint64_t itemId, NSString* bid,
-                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
-  if (!sourceURL.length) return false;
+// Hand the source IPA to the daemon, which starts on it at once. Returns the asset id.
+static NSString* dd_fairplay_queue_asset(NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                         uint64_t itemId, NSString* bid) {
   NSMutableDictionary* req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url": sourceURL,
     @"item_id": [NSString stringWithFormat:@"%llu", static_cast<unsigned long long>(itemId)],
@@ -4023,17 +4043,258 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
                        body.bytes, body.length, &st, resp) ||
       st != 200 || resp.empty()) {
     logf("FairPlay asset queue failed item=%llu status=%d", static_cast<unsigned long long>(itemId), st);
-    return false;
+    return nil;
   }
   NSData* d = [NSData dataWithBytes:resp.data() length:resp.size()];
   id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
   NSString* assetId = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary*)obj)[@"id"] : nil;
   if (![assetId isKindOfClass:[NSString class]] || assetId.length == 0) {
     logf("FairPlay asset queue invalid response item=%llu", static_cast<unsigned long long>(itemId));
-    return false;
+    return nil;
   }
+  return assetId;
+}
+
+// Downloads and decryptions started when the purchase was answered, by item id. appstored takes up
+// one app at a time, and only some ten seconds after its purchase, so this time is otherwise lost.
+// The daemon runs four jobs at most (kMaxRunningJobs): the apps appstored is on, as many as the App
+// Store downloads at a time, and one that was just bought.
+constexpr long kMaxPreparing = 3;
+constexpr NSUInteger kMaxPrefetched = 1;
+// The daemon vouches for a decrypted app for 15 minutes; past this, start over instead.
+constexpr int64_t kPrefetchMaxAgeMs = 10LL * 60LL * 1000LL;
+static NSMutableDictionary<NSNumber*, NSDictionary*>* g_dd_fp_prefetched = nil;
+
+static bool dd_same_asset(NSString* a, NSString* b) {
+  NSURL* ua = a.length ? [NSURL URLWithString:a] : nil;
+  NSURL* ub = b.length ? [NSURL URLWithString:b] : nil;
+  return ua.path.length > 0 && [ua.path isEqualToString:ub.path] && [ua.host isEqualToString:ub.host];
+}
+
+static void dd_fairplay_prefetch(NSDictionary* buyReply) {
+  if (![buyReply isKindOfClass:[NSDictionary class]]) return;
+  NSArray* songs = [buyReply[@"songList"] isKindOfClass:[NSArray class]] ? buyReply[@"songList"] : nil;
+  if (songs.count != 1 || ![songs[0] isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary* song = (NSDictionary*)songs[0];
+  if (song[@"dpInfo"] != nil || song[@"dp-info"] != nil) return;
+  NSString* url = [song[@"URL"] isKindOfClass:[NSString class]] ? song[@"URL"] : nil;
+  NSString* host = url.length ? [NSURL URLWithString:url].host.lowercaseString : nil;
+  if (![host isEqualToString:@"iosapps.itunes.apple.com"]) return;
+  NSDictionary* md = [song[@"metadata"] isKindOfClass:[NSDictionary class]] ? song[@"metadata"] : nil;
+  uint64_t itemId = parse_u64_obj(song[@"songId"] ?: md[@"itemId"] ?: md[@"item-id"]);
+  if (itemId == 0) return;
+  NSString* bid = [md[@"softwareVersionBundleId"] isKindOfClass:[NSString class]]
+      ? md[@"softwareVersionBundleId"] : nil;
+  NSArray<NSData*>* sinfs = dd_extract_sinfs_array(song[@"sinfs"]);
+
+  static dispatch_queue_t queue = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    queue = dispatch_queue_create("dev.idroid.authcompat.prefetch", DISPATCH_QUEUE_SERIAL);
+  });
+  dispatch_async(queue, ^{
+    @autoreleasepool {
+      if (!dd_fairplay_available()) return;
+      const int64_t now = monotonic_ms();
+      NSMutableArray<NSString*>* drop = [NSMutableArray array];
+      bool start = true;
+      pthread_mutex_lock(&g_dd_mu);
+      if (!g_dd_fp_prefetched) g_dd_fp_prefetched = [NSMutableDictionary dictionary];
+      for (NSNumber* key in g_dd_fp_prefetched.allKeys) {
+        NSDictionary* entry = g_dd_fp_prefetched[key];
+        bool stale = now - [entry[@"ms"] longLongValue] > kPrefetchMaxAgeMs;
+        bool sameItem = key.unsignedLongLongValue == itemId;
+        if (!stale && sameItem && dd_same_asset(entry[@"url"], url)) {
+          start = false;
+        } else if (stale || sameItem) {
+          [drop addObject:entry[@"id"]];
+          [g_dd_fp_prefetched removeObjectForKey:key];
+        }
+      }
+      if (g_dd_fp_prefetched.count >= kMaxPrefetched) start = false;
+      pthread_mutex_unlock(&g_dd_mu);
+      for (NSString* old in drop) dd_fairplay_remove_asset_id(old);
+      if (!start) return;
+
+      NSString* assetId = dd_fairplay_queue_asset(url, sinfs, itemId, bid);
+      if (!assetId) return;
+      pthread_mutex_lock(&g_dd_mu);
+      g_dd_fp_prefetched[@(itemId)] = @{@"id": assetId, @"url": url, @"ms": @(now)};
+      pthread_mutex_unlock(&g_dd_mu);
+      logf("FairPlay asset prefetch item=%llu id=%s", static_cast<unsigned long long>(itemId),
+           assetId.UTF8String ?: "?");
+    }
+  });
+}
+
+// The prefetched asset for this download, if it is still good. It is the caller's from here on.
+static NSString* dd_fairplay_take_prefetched(uint64_t itemId, NSString* sourceURL) {
+  pthread_mutex_lock(&g_dd_mu);
+  NSDictionary* entry = g_dd_fp_prefetched[@(itemId)];
+  if (entry) [g_dd_fp_prefetched removeObjectForKey:@(itemId)];
+  pthread_mutex_unlock(&g_dd_mu);
+  if (!entry) return nil;
+  if (monotonic_ms() - [entry[@"ms"] longLongValue] <= kPrefetchMaxAgeMs &&
+      dd_same_asset(entry[@"url"], sourceURL)) {
+    return entry[@"id"];
+  }
+  dd_fairplay_remove_asset_id(entry[@"id"]);
+  return nil;
+}
+
+// Ask the daemon to fetch, inject store SINF(s) if absent, and decrypt the source IPA.
+// It returns when the file is ready to be served (or failed); appstored then downloads
+// that local file itself.
+// Download progress in the App Store.
+//
+// While idroid-fairplayd fetches an app, appstored has not started its own transfer, so the App
+// Store would show nothing. The way in is appstored's observer callback for install progress. It
+// places an app on the ring at 0.6 + 0.4 * progress (downloading is the first 0.6, installing the
+// rest) without a lower bound, so a negative progress lands in the download part. The ASDProgress
+// setters, which appstored calls next, tell ours by that sign and make it a download.
+constexpr double kRingDownload = 0.6;
+constexpr double kRingInstall = 0.4;
+static char kProgressMarkedKey;
+
+static void (*orig_asd_set_install_units)(id, SEL, long long) = nullptr;
+static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
+  if (units < 0) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    units = 0;
+  }
+  if (orig_asd_set_install_units) orig_asd_set_install_units(self, _cmd, units);
+}
+
+static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
+static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
+  constexpr long long kDownloading = 2, kInstalling = 4;
+  if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
+    objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    phase = kDownloading;
+  }
+  if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
+}
+
+static void dd_show_download_progress(NSString* bid, double fraction) {
+  if (bid.length == 0 || !orig_asd_set_install_units || !orig_asd_set_phase) return;
+  static id observer = nil;
+  static dispatch_once_t once;
+  SEL sel = sel_registerName("coordinator:didUpdateProgress:forPhase:overallProgress:");
+  dispatch_once(&once, ^{
+    // The callback uses nothing of the observer itself, and init would register a second one.
+    Class cls = objc_getClass("AppInstallObserver");
+    if (cls && class_getInstanceMethod(cls, sel)) observer = [cls alloc];
+    logf("download progress %s", observer ? "on" : "unavailable");
+  });
+  if (!observer) return;
+  IDroidProgressCoordinator* coordinator = [[IDroidProgressCoordinator alloc] init];
+  coordinator.bundleID = bid;
+  coordinator.uniqueIdentifier = [NSUUID UUID];
+  // Short of the end, where the progress would no longer be negative.
+  const double shown = std::min(std::max(fraction, 0.0), 0.99) * kRingDownload;
+  const double value = (shown - kRingDownload) / kRingInstall;
+  constexpr unsigned long long kPhaseInstalling = 1;  // IXCoordinatorProgressPhaseInstalling
+  // appstored takes a percentage here.
+  ((void (*)(id, SEL, id, double, unsigned long long, double))objc_msgSend)(
+      observer, sel, coordinator, value * 100.0, kPhaseInstalling, 0.0);
+}
+
+// Download progress on the Home Screen.
+//
+// installcoordinationd computes the icon's progress from the coordinator's app asset promise, which
+// appstored only sets once its own transfer starts. Until then a stand-in promise carries the
+// daemon's progress. appstored's promise then supersedes it: installcoordinationd detaches the old
+// one before cancelling it, so the install goes on. The stand-in never completes, which is what
+// would start an install. appstored uses an empty promise of this kind itself ("fake-promise").
+static char kHomePromiseKey;
+
+static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
+  constexpr unsigned long long kClientAppStore = 1;  // IXClientAppStore
+  id coordinator = dlTask ? get_ivar_obj(dlTask, "_coordinator") : nil;
+  Class cls = objc_getClass("IXPromisedStreamingZipTransfer");
+  if (!cls || ![coordinator respondsToSelector:@selector(hasAppAssetPromise)] ||
+      ![coordinator respondsToSelector:@selector(setAppAssetPromise:error:)] ||
+      ![cls instancesRespondToSelector:@selector(setPercentComplete:)] ||
+      ![cls instancesRespondToSelector:@selector(initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:)]) {
+    logf("home screen progress unavailable");
+    return nil;
+  }
+  // One from an earlier attempt may hold data already: leave it alone.
+  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) return nil;
+  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
+                                                                          client:kClientAppStore
+                                                             streamingZipOptions:@{}
+                                                                     archiveSize:total
+                                                                 diskSpaceNeeded:0];
+  if (!promise) return nil;
+  NSError* error = nil;
+  if (![(id<IDroidInstallCoordinator>)coordinator setAppAssetPromise:promise error:&error]) {
+    logf("home screen progress refused err=%s:%ld", error.domain.UTF8String ?: "nil",
+         static_cast<long>(error.code));
+    return nil;
+  }
+  // Kept until the task is done, by when appstored has set its own.
+  objc_setAssociatedObject(dlTask, &kHomePromiseKey, promise, OBJC_ASSOCIATION_RETAIN);
+  return promise;
+}
+
+// appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
+// ring back to zero, so it is not reported.
+static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
+
+static void dd_mute_local_transfer(uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase) return;  // nothing was shown instead
+  pthread_mutex_lock(&g_dd_mu);
+  if (!g_dd_local_sizes) g_dd_local_sizes = [NSMutableSet set];
+  [g_dd_local_sizes addObject:@(static_cast<long long>(size))];
+  pthread_mutex_unlock(&g_dd_mu);
+}
+
+typedef void (^AssetProgressBlock)(long started, long long received, long long total);
+static void (*orig_asset_set_progress)(id, SEL, id) = nullptr;
+static void hook_asset_set_progress(id self, SEL _cmd, id block) {
+  if (block && orig_asset_set_progress) {
+    AssetProgressBlock report = [(AssetProgressBlock)block copy];
+    AssetProgressBlock filtered = ^(long started, long long received, long long total) {
+      pthread_mutex_lock(&g_dd_mu);
+      bool local = [g_dd_local_sizes containsObject:@(total)];
+      pthread_mutex_unlock(&g_dd_mu);
+      if (!local) report(started, received, total);
+    };
+    orig_asset_set_progress(self, _cmd, filtered);
+    return;
+  }
+  if (orig_asset_set_progress) orig_asset_set_progress(self, _cmd, block);
+}
+
+static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
+                                      uint64_t itemId, NSString* bid,
+                                      NSString* __autoreleasing* outURL, uint64_t* outSize,
+                                      bool* outPlaintextVerified, bool* outPassthrough) {
+  if (!sourceURL.length) return false;
+  NSString* assetId = dd_fairplay_take_prefetched(itemId, sourceURL);
+  bool prefetched = assetId != nil;
+  if (!assetId) assetId = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+  if (!assetId) return false;
   NSString* statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  // A prefetch that went wrong must not cost the download its own attempt.
+  auto requeue = [&]() -> bool {
+    if (!prefetched) return false;
+    prefetched = false;
+    dd_fairplay_remove_asset_id(assetId);
+    NSString* fresh = dd_fairplay_queue_asset(sourceURL, sinfs, itemId, bid);
+    if (!fresh) return false;
+    assetId = fresh;
+    statusPath = [NSString stringWithFormat:@"/v1/fairplay/asset/status?id=%@", assetId];
+    return true;
+  };
+  // Counts from the last data to arrive: a large app may take longer than this, above all next to
+  // others. The daemon ends a download that takes an hour.
+  constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
+  int64_t deadline = monotonic_ms() + kStalledMs;
+  uint64_t arrived = 0;
+  int shown = -1;  // percent last shown
+  id<IDroidZipPromise> homePromise = nil;
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:@selector(isCancelled)] &&
         ((BOOL (*)(id, SEL))objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
@@ -4053,6 +4314,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     if (!local_http_port(kFairplayPort, "GET", statusPath.UTF8String, nullptr, nullptr, 0, &sst, sr) ||
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
+      if (requeue()) continue;
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4064,7 +4326,12 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       dd_fairplay_track_asset(itemId, bid, assetId);
       if (outURL) *outURL = [NSString stringWithFormat:@"http://127.0.0.1:%u/v1/fairplay/asset/%@",
                                                         kFairplayPort, assetId];
-      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      const uint64_t size = parse_u64_obj(dict[@"bytes"]);
+      if (shown >= 0) {
+        dd_show_download_progress(bid, 1.0);
+        dd_mute_local_transfer(size);
+      }
+      if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
       if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue];
       return true;
@@ -4073,8 +4340,25 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       NSString* err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
            err.UTF8String ?: "?");
+      if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
       return false;
+    }
+    const uint64_t total = parse_u64_obj(dict[@"source_total"]);
+    if (total > 0) {
+      const uint64_t received = std::min(parse_u64_obj(dict[@"source_received"]), total);
+      if (received != arrived) {
+        arrived = received;
+        deadline = monotonic_ms() + kStalledMs;
+      }
+      const int percent = static_cast<int>(received * 100 / total);
+      if (percent != shown) {
+        if (shown < 0) homePromise = dd_start_home_progress(dlTask, total);
+        shown = percent;
+        const double fraction = static_cast<double>(received) / static_cast<double>(total);
+        dd_show_download_progress(bid, fraction);
+        [homePromise setPercentComplete:std::min(fraction, 0.99)];
+      }
     }
     usleep(200000);
   }
@@ -4134,7 +4418,7 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
 
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
-static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+static void dd_prepare_app_download(id self) {
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -4258,7 +4542,66 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     }
     t_in_app_dl--;
   }
-  if (orig_app_dl_main) orig_app_dl_main(self, _cmd, handler);
+}
+
+// appstored starts and installs every app on one operation queue that runs a single task at a time.
+// Waiting there for idroid-fairplayd would hold up apps that are ready, so the queue gets an extra
+// slot for each waiting download, and the download itself starts in the regular one.
+static void dd_add_waiting_download(NSOperationQueue* queue, NSInteger change) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static NSInteger waiting = 0;
+  static NSInteger regular = 1;
+  pthread_mutex_lock(&mu);
+  if (waiting == 0) regular = queue.maxConcurrentOperationCount;
+  waiting += change;
+  queue.maxConcurrentOperationCount = regular + waiting;
+  pthread_mutex_unlock(&mu);
+}
+
+static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+  if (!orig_app_dl_main) return;
+  NSOperationQueue* queue = NSOperationQueue.currentQueue;
+  if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
+      queue.maxConcurrentOperationCount < 1) {
+    dd_prepare_app_download(self);
+    orig_app_dl_main(self, _cmd, handler);
+    return;
+  }
+  static dispatch_semaphore_t preparing = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ preparing = dispatch_semaphore_create(kMaxPreparing); });
+
+  void (^finish)(NSError*) = [handler copy];
+  dd_add_waiting_download(queue, 1);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_semaphore_wait(preparing, DISPATCH_TIME_FOREVER);
+    dd_prepare_app_download(self);
+    dispatch_semaphore_signal(preparing);
+
+    __block bool started = false;
+    void (^download)() = ^{
+      dispatch_semaphore_t done = dispatch_semaphore_create(0);
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        dd_add_waiting_download(queue, -1);
+        finish(error);
+        dispatch_semaphore_signal(done);
+      });
+      dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    };
+    NSBlockOperation* turn = [NSBlockOperation blockOperationWithBlock:^{
+      started = true;
+      download();
+    }];
+    if ([self isKindOfClass:[NSOperation class]]) {
+      turn.queuePriority = ((NSOperation*)self).queuePriority;
+      turn.qualityOfService = ((NSOperation*)self).qualityOfService;
+    }
+    // Cancelled before its turn: the task still has to finish.
+    turn.completionBlock = ^{
+      if (!started) download();
+    };
+    [queue addOperation:turn];
+  });
 }
 
 static void (*orig_app_inst_main)(id, SEL) = nullptr;
@@ -5969,6 +6312,9 @@ void install_all_hooks() {
         added += hook_method("FailPurchaseTask", "main", false, (IMP)hook_fail_purchase_main, (IMP*)&orig_fail_purchase_main);
         added += hook_method("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main);
         added += hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main);
+        added += hook_method("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units);
+        added += hook_method("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase);
+        added += hook_method("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress);
         added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);
       }
       added += hook_method("ISAMSBagShim", "arrayForKey:", false, (IMP)hook_shim_arrayForKey, (IMP*)&orig_shim_arrayForKey);
