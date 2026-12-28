@@ -5679,11 +5679,48 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
   if (orig_sess_create) orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
 }
 
-// Observe AMSAuthenticateTask result/error in store procs (zero PII)
+// Settings has none of the store hooks, so its Media & Purchases page fails without a trace. Log its
+// store requests without changing them: host, path, status and error codes only.
+static void (*orig_settings_store_request)(id, SEL, id, unsigned long long, id, id, id) = nullptr;
+static void hook_settings_store_request(id self, SEL _cmd, id req, unsigned long long sp,
+                                        id activity, id created, id completed) {
+  NSURL* url = [req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest*)req URL] : nil;
+  NSString* host = [url.host copy];
+  NSString* path = [url.path copy];
+  logf("SettingsStore request host=%s path=%s", host.UTF8String ?: "?", path.UTF8String ?: "/");
+  id done = completed;
+  if (completed) {
+    void (^origDone)(id, id) = (void (^)(id, id))[completed copy];
+    done = ^(id result, id error) {
+      long status = 0;
+      if ([result respondsToSelector:sel_registerName("response")]) {
+        id response = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+          status = static_cast<long>([(NSHTTPURLResponse*)response statusCode]);
+        }
+      }
+      NSError* err = [error isKindOfClass:[NSError class]] ? (NSError*)error : nil;
+      id errStatus = err.userInfo[@"AMSStatusCode"];
+      if (status == 0 && [errStatus respondsToSelector:@selector(integerValue)]) {
+        status = static_cast<long>([errStatus integerValue]);
+      }
+      NSError* cause = err.userInfo[NSUnderlyingErrorKey];
+      if (![cause isKindOfClass:[NSError class]]) cause = nil;
+      logf("SettingsStore response host=%s path=%s http=%ld err=%s:%ld cause=%s:%ld",
+           host.UTF8String ?: "?", path.UTF8String ?: "/", status,
+           err ? err.domain.UTF8String : "none", static_cast<long>(err.code),
+           cause ? cause.domain.UTF8String : "none", static_cast<long>(cause.code));
+      origDone(result, error);
+    };
+  }
+  if (orig_settings_store_request) orig_settings_store_request(self, _cmd, req, sp, activity, created, done);
+}
+
+// Observe AMSAuthenticateTask result/error in store procs and Settings (zero PII)
 static id (*orig_ams_auth_perform)(id, SEL) = nullptr;
 static id hook_ams_auth_perform(id self, SEL _cmd) {
   id p = orig_ams_auth_perform ? orig_ams_auth_perform(self, _cmd) : nil;
-  if (g_is_store_proc && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+  if ((g_is_store_proc || g_is_preferences) && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
     void (^obs)(id, id) = ^(id res, id err) {
       if ([err isKindOfClass:[NSError class]]) {
         NSError* e = (NSError*)err;
@@ -6734,6 +6771,11 @@ void install_all_hooks() {
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
       added += hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false, (IMP)hook_aida_signin_svc, (IMP*)&orig_aida_signin_svc);
+      if (hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_settings_store_request, (IMP*)&orig_settings_store_request)) {
+        ++added;
+        logf("SettingsStore logging attached");
+      }
+      added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);
     }
     if (g_wants_icloud_align) {
       added += hook_method("AARequest", "urlRequest", false, (IMP)hook_aa_base_req_url_req, (IMP*)&orig_aa_base_req_url_req);
