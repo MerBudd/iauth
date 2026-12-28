@@ -1614,43 +1614,6 @@ static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) 
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
 }
 
-// How Apple answered the Apple Account pages in Settings: host, path, status and error codes only.
-static void log_account_page(NSURLSessionTask* task, NSURLResponse* response, NSError* error) {
-  NSURL* url = task.originalRequest.URL;
-  if (!url_is_gsa_host(url.absoluteString)) return;
-  NSHTTPURLResponse* http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse*)response : nil;
-  logf("AccountPage host=%s path=%s http=%ld ct=%s err=%s:%ld", url.host.UTF8String ?: "?",
-       url.path.UTF8String ?: "/", static_cast<long>(http.statusCode), http.MIMEType.UTF8String ?: "none",
-       error ? error.domain.UTF8String : "none", static_cast<long>(error.code));
-}
-
-typedef void (*page_response_fn_t)(id, SEL, id, NSURLSessionTask*, NSURLResponse*, id);
-typedef void (*page_complete_fn_t)(id, SEL, id, NSURLSessionTask*, NSError*);
-
-static page_response_fn_t orig_rui_req_response = nullptr;
-static void hook_rui_req_response(id self, SEL _cmd, id session, NSURLSessionTask* task, NSURLResponse* response, id done) {
-  log_account_page(task, response, nil);
-  if (orig_rui_req_response) orig_rui_req_response(self, _cmd, session, task, response, done);
-}
-
-static page_complete_fn_t orig_rui_req_complete = nullptr;
-static void hook_rui_req_complete(id self, SEL _cmd, id session, NSURLSessionTask* task, NSError* error) {
-  if (error) log_account_page(task, task.response, error);
-  if (orig_rui_req_complete) orig_rui_req_complete(self, _cmd, session, task, error);
-}
-
-static page_response_fn_t orig_rui_loader_response = nullptr;
-static void hook_rui_loader_response(id self, SEL _cmd, id session, NSURLSessionTask* task, NSURLResponse* response, id done) {
-  log_account_page(task, response, nil);
-  if (orig_rui_loader_response) orig_rui_loader_response(self, _cmd, session, task, response, done);
-}
-
-static page_complete_fn_t orig_rui_loader_complete = nullptr;
-static void hook_rui_loader_complete(id self, SEL _cmd, id session, NSURLSessionTask* task, NSError* error) {
-  if (error) log_account_page(task, task.response, error);
-  if (orig_rui_loader_complete) orig_rui_loader_complete(self, _cmd, session, task, error);
-}
-
 // AADeviceProvisioningSession -> exact keys @"mid_data" and @"otp_data"!
 static NSDictionary* (*orig_aa_dev_prov_info)(id, SEL) = nullptr;
 static NSDictionary* hook_aa_dev_prov_info(id self, SEL _cmd) {
@@ -6744,17 +6707,6 @@ void install_all_hooks() {
     added += hook_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", false, (IMP)hook_ak_srl_sign_common, (IMP*)&orig_ak_srl_sign_common);
     added += hook_method("RUIHTTPRequest", "loadRequest:", false, (IMP)hook_rui_load_req, (IMP*)&orig_rui_load_req);
     added += hook_method("RUIHTTPRequest", "_loadRequestMain:", false, (IMP)hook_rui_load_req_main, (IMP*)&orig_rui_load_req_main);
-    if (g_is_preferences) {
-      const char* responseSel = "URLSession:dataTask:didReceiveResponse:completionHandler:";
-      const char* completeSel = "URLSession:task:didCompleteWithError:";
-      int pages = 0;
-      pages += hook_method("RUIHTTPRequest", responseSel, false, (IMP)hook_rui_req_response, (IMP*)&orig_rui_req_response);
-      pages += hook_method("RUIHTTPRequest", completeSel, false, (IMP)hook_rui_req_complete, (IMP*)&orig_rui_req_complete);
-      pages += hook_method("RUILoader", responseSel, false, (IMP)hook_rui_loader_response, (IMP*)&orig_rui_loader_response);
-      pages += hook_method("RUILoader", completeSel, false, (IMP)hook_rui_loader_complete, (IMP*)&orig_rui_loader_complete);
-      logf("AccountPage hooks=%d", pages);
-      added += pages;
-    }
 
     if (g_is_akd) {
       added += hook_method("AIASSession",
