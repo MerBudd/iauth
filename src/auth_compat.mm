@@ -1928,7 +1928,8 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
       }
       if ([pl isKindOfClass:[NSDictionary class]]) {
         bkeys = join_key_names((NSDictionary*)pl);
-        if (httpSt >= 400) codes = refusal_codes((NSDictionary*)pl);
+        // iCloud also refuses inside an HTTP 200, with a status of its own.
+        if (httpSt >= 400 || (plistSt != 0 && plistSt != -9999)) codes = refusal_codes((NSDictionary*)pl);
       }
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s codes=%s rhkeys=[%s] bkeys=[%s]",
