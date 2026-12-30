@@ -28,9 +28,9 @@
 
 ## Requirements
 
-- **iDroid** running `iOS 27.2.1` (`24B156`, `iPhone14,7`) on an arm64 Android device, in beta `0.12.0-408` or later. Earlier versions used Sileo and an environment that current iDroid no longer starts; see [After an iDroid update](https://iauth.cc/troubleshooting/#after-update).
+- **iDroid** running `iOS 27.2.1` (`24B156`, `iPhone14,7`) on an arm64 Android device, version `0.13.0` or later (or beta `0.12.0-408`+). Earlier versions used Sileo and an environment that current iDroid no longer starts; see [After an iDroid update](https://iauth.cc/troubleshooting/#after-update).
 - In iDroid's settings on the Android side (long-press the iDroid icon → **Settings** → **Device** → **Package environment**), a bootstrap installed with **Install Bootstrap…** and **Enable tweak injection** turned on. Without tweak injection the package installs but iOS never loads its hooks.
-- [ElleKit](https://github.com/owngoal-dev/ellekit), which loads the hooks. It is a dependency of the package, so Irisin installs it too, from `https://apt.owngoal.dev`.
+- [ElleKit](https://github.com/owngoal-dev/ellekit), which loads the hooks. `https://iauth.cc/` indexes the official upstream ElleKit builds (from `https://apt.owngoal.dev` for RootHide and `https://ellekit.space` for Rootless), so adding `https://iauth.cc/` in Irisin installs both together. If installing a `.deb` manually without the repo, add `https://apt.owngoal.dev` (RootHide) or `https://ellekit.space` (Rootless) in Irisin and install ElleKit first.
 - Internet access on the device (the first iCloud sign-in downloads ~55 MB from Apple's official CDN once to initialize on-device qualification and caches it locally).
 
 ---
@@ -80,7 +80,7 @@ The built packages are output to `out/dev.idroid.ext.appleauth_<version>_iphoneo
 ### 1. Sign In to Your Apple Account & iCloud
 
 1. Restart iDroid after installation and open **Settings**.
-2. Tap **Sign in to your iPhone** and enter your Apple Account credentials.
+2. Tap **Sign in to your iPhone** and enter your Apple Account **email address** and password (avoid using a phone number as the username, which can fail with *"Verification Failed"*).
 3. Complete the **Two-Factor Authentication (2FA)** prompt when asked.
 4. **First-time iCloud login note**: On the very first iCloud sign-in, the on-device qualification service automatically downloads and caches ~55 MB from Apple's official CDN (typically ~30 seconds). Subsequent sign-ins use the local cache and complete in under a second.
 

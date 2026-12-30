@@ -25,6 +25,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <memory>
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -34,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
@@ -457,6 +459,9 @@ bool url_is_icloud_host(NSString* urlStr) {
          [host isEqualToString:@"icloud.com.cn"] || [host hasSuffix:@".icloud.com.cn"];
 }
 
+// Where accountsd fetches the service tokens again when it renews an Apple Account in the background.
+static NSString* const kPrefpaneDelegatesPath = @"/setup/prefpane/loginDelegates";
+
 bool url_is_aa_token_exchange(NSString* urlStr) {
   if (!url_is_icloud_host(urlStr)) return false;
   NSURL* u = [NSURL URLWithString:urlStr];
@@ -467,6 +472,7 @@ bool url_is_aa_token_exchange(NSString* urlStr) {
     return false;
   }
   return [path hasPrefix:@"/setup/iosbuddy/loginDelegates"] ||
+         [path hasPrefix:kPrefpaneDelegatesPath] ||
          [path hasPrefix:@"/setup/signin/v2/login"] ||
          [path hasPrefix:@"/setup/account/loginOrCreateAccount"];
 }
@@ -1209,10 +1215,12 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-// Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
-// requests have been answered from that since.
+// Under the mutex, for each root AppleAccount: when it was last renewed (monotonic ms), and how
+// many further requests have been answered from that since.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
-constexpr int64_t kRenewFreshMs = 60000;
+static NSMutableDictionary<NSString*, NSNumber*>* g_aa_renew_failed = nil;
+constexpr int64_t kRenewFreshMs = 600000;
+constexpr int64_t kRenewFailBackoffMs = 600000;
 constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
 
 static NSString* acct_ident(id account) {
@@ -1227,6 +1235,17 @@ static NSString* acct_parent_type_ident(id account) {
   return acct_type_ident(parent);
 }
 
+static NSString* acct_root_aa_ident(id account) {
+  if (account && [account respondsToSelector:sel_registerName("parentAccount")]) {
+    id parent = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
+    if (parent && [acct_type_ident(parent) isEqualToString:@"com.apple.account.AppleAccount"]) {
+      NSString* pid = acct_ident(parent);
+      if (pid) return pid;
+    }
+  }
+  return acct_ident(account);
+}
+
 static void (*orig_acd_renew)(id, SEL, id, id, id) = nullptr;
 static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
   NSString* acctType = acct_type_ident(account);
@@ -1237,7 +1256,7 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
               [acctType isEqualToString:@"com.apple.account.DeviceLocator"] ||
               [acctType isEqualToString:@"com.apple.account.FindMyFriends"];
   if (isAA) {
-    NSString* acctIdent = acct_ident(account);
+    NSString* rootIdent = acct_root_aa_ident(account);
     id client = [self respondsToSelector:sel_registerName("client")]
         ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
     NSString* bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
@@ -1268,12 +1287,25 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       }
       return;
     }
+    if (!is_interactive && !get_cached_gsa_identity(nullptr, nullptr, nullptr)) {
+      // Without idroid-anisetted no renewal can work, and AuthKit reports that as "rejected": the
+      // credentials then count as bad, and iOS asks for the password even once the daemon is back.
+      logf("ACD renewCredentials postponed, no anisette: client=%s type=%s", cstr, acctType.UTF8String ?: "?");
+      if (comp) {
+        void (^cb)(NSNumber*, NSError*) = comp;
+        cb(@(2), [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil]);  // ...ResultFailed
+      }
+      return;
+    }
     if (!is_interactive) {
+      int64_t now = monotonic_ms();
       pthread_mutex_lock(&g_aa_renew_mu);
-      NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < kRenewFreshMs;
+      NSArray<NSNumber*>* last = rootIdent ? g_aa_renewed[rootIdent] : nil;
+      bool recent = last != nil && now - last[0].longLongValue < kRenewFreshMs;
       long long answers = recent ? last[1].longLongValue + 1 : 0;
-      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+      if (recent) g_aa_renewed[rootIdent] = @[ last[0], @(answers) ];
+      NSNumber* lastFail = (!recent && rootIdent) ? g_aa_renew_failed[rootIdent] : nil;
+      bool recentFail = lastFail != nil && now - lastFail.longLongValue < kRenewFailBackoffMs;
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
@@ -1289,25 +1321,44 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         }
         return;
       }
-      // Strip ShouldForce from background daemons so accountsd's own ACRateLimiter applies.
-      if ([options isKindOfClass:[NSDictionary class]] && ((NSDictionary*)options)[@"ShouldForce"]) {
-        NSMutableDictionary* m = [(NSDictionary*)options mutableCopy];
-        [m removeObjectForKey:@"ShouldForce"];
-        options = m;
+      if (recentFail) {
+        static std::atomic<uint32_t> s_bg_fail_drop{0};
+        uint32_t n = s_bg_fail_drop.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 100) == 0) {
+          logf("ACD renewCredentials backoff after recent failure #%u client=%s type=%s",
+               n, cstr, acctType.UTF8String ?: "?");
+        }
+        if (comp) {
+          void (^cb)(NSNumber*, NSError*) = comp;
+          cb(@(1), nil);  // ACAccountCredentialRenewResultRejected (signals backoff)
+        }
+        return;
       }
+      // Strip ShouldForce and avoid UI prompts for background daemons so they neither bypass
+      // accountsd's own ACRateLimiter nor pop up blocking modal password alerts.
+      NSMutableDictionary* m = [options isKindOfClass:[NSDictionary class]]
+          ? [(NSDictionary*)options mutableCopy]
+          : [NSMutableDictionary dictionaryWithCapacity:2];
+      [m removeObjectForKey:@"ShouldForce"];
+      m[@"ShouldAvoidUI"] = @YES;
+      options = m;
     }
     NSString* typeCopy = [acctType copy];
     void (^origCb)(NSNumber*, NSError*) = comp;
     void (^wrap)(NSNumber*, NSError*) = ^(NSNumber* resObj, NSError* err) {
       long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
-      if (rv == 0L) {
-        pthread_mutex_lock(&g_aa_renew_mu);
-        if (acctIdent) {
+      pthread_mutex_lock(&g_aa_renew_mu);
+      if (rootIdent) {
+        if (rv == 0L) {
           if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-          g_aa_renewed[acctIdent] = @[ @(monotonic_ms()), @0 ];
+          g_aa_renewed[rootIdent] = @[ @(monotonic_ms()), @0 ];
+          [g_aa_renew_failed removeObjectForKey:rootIdent];
+        } else if (!is_interactive) {
+          if (!g_aa_renew_failed) g_aa_renew_failed = [NSMutableDictionary dictionaryWithCapacity:4];
+          g_aa_renew_failed[rootIdent] = @(monotonic_ms());
         }
-        pthread_mutex_unlock(&g_aa_renew_mu);
       }
+      pthread_mutex_unlock(&g_aa_renew_mu);
       logf("ACD renewCredentials client=%s type=%s res=%ld err=%s:%ld",
            clientTag.UTF8String ?: "unknown", typeCopy.UTF8String ?: "?", rv,
            (err && err.domain.UTF8String) ? err.domain.UTF8String : "none",
@@ -1749,6 +1800,15 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
   }
+  // Unlike the sign-in requests, this one does not pass through an Absinthe signer, so sign it here.
+  if ([mreq.URL.path hasPrefix:kPrefpaneDelegatesPath] &&
+      [mreq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"] == nil) {
+    NSData* sig = fetch_nac_relay_sig(mreq.HTTPBody ?: [NSData data]);
+    if (sig.length > 0) {
+      [mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+    }
+    logf("%s prefpane NAC sig=%lu", tag, static_cast<unsigned long>(sig.length));
+  }
   NSString* hkeys = join_key_names(mreq.allHTTPHeaderFields);
   NSString* auth = [mreq valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
@@ -1873,6 +1933,35 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
+// The prefpane answer names the account only inside its delegates, but AppleAccount reads a "dsid" at
+// the top, as the iosbuddy answer has it. Returns the answer with that added, or `data` as it was.
+static id add_delegates_dsid(id httpResponse, id data) {
+  if (![httpResponse isKindOfClass:[NSHTTPURLResponse class]] || ![data isKindOfClass:[NSData class]]) return data;
+  NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
+  NSData* body = (NSData*)data;
+  if (hr.statusCode != 200 || ![hr.URL.path hasPrefix:kPrefpaneDelegatesPath] ||
+      body.length == 0 || body.length >= 262144) {
+    return data;
+  }
+  NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+  id root = [NSPropertyListSerialization propertyListWithData:body options:0 format:&fmt error:nil];
+  if (![root isKindOfClass:[NSDictionary class]] || root[@"dsid"] != nil) return data;
+  auto as_dict = [](id o) -> NSDictionary* { return [o isKindOfClass:[NSDictionary class]] ? o : nil; };
+  NSDictionary* info = as_dict(as_dict(as_dict(as_dict(root[@"delegates"])[@"com.apple.mobileme"])
+                                           [@"service-data"])[@"appleAccountInfo"]);
+  id dsid = info[@"dsid"] ?: info[@"dsPrsID"];
+  if ([dsid isKindOfClass:[NSNumber class]]) dsid = [dsid stringValue];
+  if (![dsid isKindOfClass:[NSString class]] || [(NSString*)dsid length] == 0) {
+    logf("AAResponse prefpane delegates without a dsid");
+    return data;
+  }
+  NSMutableDictionary* patched = [root mutableCopy];
+  patched[@"dsid"] = dsid;
+  NSData* out = [NSPropertyListSerialization dataWithPropertyList:patched format:fmt options:0 error:nil];
+  logf("AAResponse prefpane delegates: added dsid ok=%d", out.length > 0 ? 1 : 0);
+  return out.length > 0 ? out : data;
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -1880,6 +1969,7 @@ __attribute__((ns_returns_retained))
 static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
                                   id httpResponse, id data, id mediaType) {
   if (!orig_aa_resp_init_media) return nil;
+  data = add_delegates_dsid(httpResponse, data);
   id ret = orig_aa_resp_init_media(self, _cmd, httpResponse, data, mediaType);
   if (ret && [httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
     NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
@@ -2281,6 +2371,9 @@ static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
   logf("rewrite buyProduct item=%lld as a redownload", [item longLongValue]);
 }
 
+static bool dd_is_buy_path(NSString* path);
+static bool dd_is_store_buy_host(NSString* host);
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2291,15 +2384,11 @@ static id rewrite_store_request(id req) {
   if (!url || !method || !host || !path) return req;
   if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) return req;
 
-  // 1) buyProduct on *-buy.itunes.apple.com:
+  // 1) buyProduct on *-buy.itunes.apple.com and confirmBuy on *-buylite.itunes.apple.com:
   //    Use MacAppStore (dt:1) UA to match our SAP-200 / mz_at0 / X-Token (dt:1) session and
   //    12-hex store_guid + kbsync(hardware6). Live-verified to return HTTP 200 st=0 songs=1
   //    dp=0 (plaintext universal iOS IPA from iosapps.itunes.apple.com) + sinfs=1!
-  if (g_is_appstored &&
-      ([host.lowercaseString isEqualToString:@"buy.itunes.apple.com"] ||
-       [host.lowercaseString hasSuffix:@"-buy.itunes.apple.com"]) &&
-      ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-       [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+  if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {
     NSMutableURLRequest* mreq = [urlReq mutableCopy];
     if (!mreq) return req;
     [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];
@@ -2648,6 +2737,7 @@ static bool is_incompatible_buy_response(NSDictionary* pd) {
       @"not compatible", @"incompatible", @"not available for mac",
       @"requires ios", @"requires iphone", @"not supported on this",
       @"不兼容", @"不相容", @"不支持此设备", @"不支持此装置", @"不支援此裝置",
+      @"互換性がありません", @"互換性がない",
       @"mzbuy.incompatible", @"incompatibledevice", @"devicenotsupported",
       @"notsupportedondevice", @"app not compatible",
       // The app needs a newer macOS than kMacStoreBuyUA names; its iPhone build does not.
@@ -2817,7 +2907,8 @@ static bool is_in_app_buy_request(id task) {
 // The iAuth app's own translation of `english`, so the dialog names its section the way the app
 // does. nil if the file can't be read from here or has no such text.
 static NSString* iauth_app_text(NSString* english) {
-  NSBundle* app = [NSBundle bundleWithPath:@(idroid_jbpath("/Applications/AppleAuthImporter.app"))];
+  static const char* const appPath = idroid_jbpath("/Applications/AppleAuthImporter.app");
+  NSBundle* app = [NSBundle bundleWithPath:@(appPath)];
   NSString* lang = [NSBundle preferredLocalizationsFromArray:app.localizations ?: @[]
                                               forPreferences:NSLocale.preferredLanguages].firstObject;
   NSString* path = lang ? [app pathForResource:@"Localizable" ofType:@"strings"
@@ -3536,7 +3627,8 @@ static void dd_set_hdr_ci_if_missing(NSMutableDictionary<NSString*, NSString*>* 
 
 static bool dd_is_buy_path(NSString* path) {
   return [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"];
+         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/buy/v1/confirmBuy"];
 }
 
 static bool dd_is_buy_host(NSString* host) {
@@ -3544,6 +3636,17 @@ static bool dd_is_buy_host(NSString* host) {
   NSString* low = host.lowercaseString;
   return [low isEqualToString:@"buy.itunes.apple.com"] ||
          ([low hasSuffix:@"-buy.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_buylite_host(NSString* host) {
+  if (!host.length) return false;
+  NSString* low = host.lowercaseString;
+  return [low isEqualToString:@"buylite.itunes.apple.com"] ||
+         ([low hasSuffix:@"-buylite.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_store_buy_host(NSString* host) {
+  return dd_is_buy_host(host) || dd_is_buylite_host(host);
 }
 
 static bool dd_is_cloneable_buy_header(NSString* key) {
@@ -3604,7 +3707,7 @@ static void dd_capture_request(id req) {
   if (dsid > 0ULL) g_dd_dsid = dsid;
   if (dd_is_buy_host(host)) g_dd_buy_host = [host copy];
   if (isBuy) {
-    if (u.absoluteString.length > 0) g_dd_buy_url = [u.absoluteString copy];
+    if (u.absoluteString.length > 0 && dd_is_buy_host(host)) g_dd_buy_url = [u.absoluteString copy];
     NSString* ua = [ur valueForHTTPHeaderField:@"User-Agent"];
     if (ua.length > 0) g_dd_buy_ua = [ua copy];
     NSString* ck = [ur valueForHTTPHeaderField:@"Cookie"];
@@ -3887,7 +3990,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
     NSURLSessionTask* t = (NSURLSessionTask*)task;
     NSURLRequest* ur = t.currentRequest ?: t.originalRequest;
     if ([ur isKindOfClass:[NSURLRequest class]]) {
-      if (ur.URL.host.length > 0) host = ur.URL.host;
+      if (ur.URL.host.length > 0 && dd_is_buy_host(ur.URL.host)) host = ur.URL.host;
       sf = [ur valueForHTTPHeaderField:@"X-Apple-Store-Front"];
       xtok = [ur valueForHTTPHeaderField:@"X-Token"];
       cookie = [ur valueForHTTPHeaderField:@"Cookie"];
@@ -4653,15 +4756,33 @@ static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
 }
 
 // appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
-// ring back to zero, so it is not reported.
-static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
+// ring back to zero, so it is not reported. Refcounted per active task so future real transfers
+// of the same size are not permanently muted if authorization is erased.
+static std::unordered_map<long long, int> g_dd_local_size_counts;  // guarded by g_dd_mu
+static char kMutedSizeKey;
 
-static void dd_mute_local_transfer(uint64_t size) {
-  if (!orig_asd_set_install_units || !orig_asd_set_phase) return;  // nothing was shown instead
+static void dd_unmute_local_transfer(id dlTask) {
+  if (!dlTask) return;
+  NSNumber* prev = objc_getAssociatedObject(dlTask, &kMutedSizeKey);
+  if (!prev) return;
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, nil, OBJC_ASSOCIATION_RETAIN);
+  const long long sz = prev.longLongValue;
   pthread_mutex_lock(&g_dd_mu);
-  if (!g_dd_local_sizes) g_dd_local_sizes = [NSMutableSet set];
-  [g_dd_local_sizes addObject:@(static_cast<long long>(size))];
+  auto it = g_dd_local_size_counts.find(sz);
+  if (it != g_dd_local_size_counts.end()) {
+    if (--it->second <= 0) g_dd_local_size_counts.erase(it);
+  }
   pthread_mutex_unlock(&g_dd_mu);
+}
+
+static void dd_mute_local_transfer(id dlTask, uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase || !dlTask || size == 0) return;
+  dd_unmute_local_transfer(dlTask);
+  const long long sz = static_cast<long long>(size);
+  pthread_mutex_lock(&g_dd_mu);
+  g_dd_local_size_counts[sz]++;
+  pthread_mutex_unlock(&g_dd_mu);
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, @(sz), OBJC_ASSOCIATION_RETAIN);
 }
 
 typedef void (^AssetProgressBlock)(long started, long long received, long long total);
@@ -4671,7 +4792,8 @@ static void hook_asset_set_progress(id self, SEL _cmd, id block) {
     AssetProgressBlock report = [(AssetProgressBlock)block copy];
     AssetProgressBlock filtered = ^(long started, long long received, long long total) {
       pthread_mutex_lock(&g_dd_mu);
-      bool local = [g_dd_local_sizes containsObject:@(total)];
+      auto it = g_dd_local_size_counts.find(total);
+      bool local = (it != g_dd_local_size_counts.end() && it->second > 0);
       pthread_mutex_unlock(&g_dd_mu);
       if (!local) report(started, received, total);
     };
@@ -4743,7 +4865,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       const uint64_t size = parse_u64_obj(dict[@"bytes"]);
       if (shown >= 0) {
         dd_show_download_progress(bid, 1.0);
-        dd_mute_local_transfer(size);
+        dd_mute_local_transfer(dlTask, size);
       }
       if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
@@ -4962,13 +5084,22 @@ static void dd_prepare_app_download(id self) {
 // Waiting there for idroid-fairplayd would hold up apps that are ready, so the queue gets an extra
 // slot for each waiting download, and the download itself starts in the regular one.
 static void dd_add_waiting_download(NSOperationQueue* queue, NSInteger change) {
+  if (!queue) return;
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-  static NSInteger waiting = 0;
-  static NSInteger regular = 1;
+  struct QueueSlots {
+    NSInteger waiting = 0;
+    NSInteger regular = 1;
+  };
+  static std::unordered_map<uintptr_t, QueueSlots> slotsByQueue;
+  const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void*)queue);
   pthread_mutex_lock(&mu);
-  if (waiting == 0) regular = queue.maxConcurrentOperationCount;
-  waiting += change;
-  queue.maxConcurrentOperationCount = regular + waiting;
+  auto& st = slotsByQueue[key];
+  if (st.waiting == 0 && change > 0) {
+    st.regular = std::max<NSInteger>(1, queue.maxConcurrentOperationCount);
+  }
+  st.waiting = std::max<NSInteger>(0, st.waiting + change);
+  queue.maxConcurrentOperationCount = st.regular + st.waiting;
+  if (st.waiting == 0) slotsByQueue.erase(key);
   pthread_mutex_unlock(&mu);
 }
 
@@ -4978,7 +5109,16 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
   if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
       queue.maxConcurrentOperationCount < 1) {
     dd_prepare_app_download(self);
-    orig_app_dl_main(self, _cmd, handler);
+    if (handler) {
+      void (^finish)(NSError*) = [handler copy];
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        dd_unmute_local_transfer(self);
+        finish(error);
+      });
+    } else {
+      orig_app_dl_main(self, _cmd, handler);
+      dd_unmute_local_transfer(self);
+    }
     return;
   }
   static dispatch_semaphore_t preparing = nil;
@@ -4992,18 +5132,22 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     dd_prepare_app_download(self);
     dispatch_semaphore_signal(preparing);
 
-    __block bool started = false;
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
     void (^download)() = ^{
+      if (started->exchange(true, std::memory_order_acq_rel)) return;
       dispatch_semaphore_t done = dispatch_semaphore_create(0);
       orig_app_dl_main(self, _cmd, ^(NSError* error) {
-        dd_add_waiting_download(queue, -1);
-        finish(error);
-        dispatch_semaphore_signal(done);
+        if (!finished->exchange(true, std::memory_order_acq_rel)) {
+          dd_unmute_local_transfer(self);
+          dd_add_waiting_download(queue, -1);
+          finish(error);
+          dispatch_semaphore_signal(done);
+        }
       });
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     };
     NSBlockOperation* turn = [NSBlockOperation blockOperationWithBlock:^{
-      started = true;
       download();
     }];
     if ([self isKindOfClass:[NSOperation class]]) {
@@ -5012,7 +5156,7 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     }
     // Cancelled before its turn: the task still has to finish.
     turn.completionBlock = ^{
-      if (!started) download();
+      download();
     };
     [queue addOperation:turn];
   });
@@ -6773,23 +6917,25 @@ void install_all_hooks() {
     added += hook_method("SSVFairPlaySAPSession", "signData:completionBlock:", false, (IMP)hook_ssv_sign_comp, (IMP*)&orig_ssv_sign_comp);
     added += hook_method("SSVFairPlaySAPSession", "primed", false, (IMP)hook_ssv_primed, nullptr);
 
-    // AMSAnisette & AMSAnisetteProvisionTask (skip in Preferences)
-    if (!g_is_preferences) {
-      added += hook_method("AMSAnisette", "_headersForRequest:account:type:", true, (IMP)hook_ams_anisette_ihdrs, (IMP*)&orig_ams_anisette_ihdrs);
-      added += hook_method("AMSAnisette", "handleResponse:type:bag:account:", true, (IMP)hook_ams_ani_handle_resp, (IMP*)&orig_ams_ani_handle_resp);
-      added += hook_method("AMSAnisette", "_handleActionName:actionData:account:type:bag:", true, (IMP)hook_ams_ani_handle_action, (IMP*)&orig_ams_ani_handle_action);
-      added += hook_method("AMSAnisette", "_eraseProvisioningForType:account:", true, (IMP)hook_ams_ani_erase, (IMP*)&orig_ams_ani_erase);
-      added += hook_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:", true, (IMP)hook_ams_ani_sync, (IMP*)&orig_ams_ani_sync);
-      added += hook_method("AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:", false, (IMP)hook_ams_prov_start, (IMP*)&orig_ams_prov_start);
-      added += hook_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:", false, (IMP)hook_ams_prov_finish, (IMP*)&orig_ams_prov_finish);
-    }
-
     // AMSKeybag KBSYNC
     added += hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:error:", false, (IMP)hook_kb_sync_acct, (IMP*)&orig_kb_sync_acct);
     added += hook_method("AMSKeybag", "keybagSyncData:transactionType:outError:", false, (IMP)hook_kb_sync_legacy, (IMP*)&orig_kb_sync_legacy);
     added += hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:errorForSwift:", false, (IMP)hook_kb_sync_swift, (IMP*)&orig_kb_sync_swift);
     added += hook_method("AMSKeybag", "importKeybagWithData:error:", false, (IMP)hook_kb_import, nullptr);
     added += hook_method("AMSKeybag", "importKeybagData:outError:", false, (IMP)hook_kb_import, nullptr);
+  }
+
+  // Apple checks the device with these headers before it answers a store account request. Settings
+  // needs them too: without them its Media & Purchases page is asked to set the device up again,
+  // which iOS can't do here (AMSErrorDomain 307), so the page fails without asking for the password.
+  if (g_is_store_proc || g_is_preferences) {
+    added += hook_method("AMSAnisette", "_headersForRequest:account:type:", true, (IMP)hook_ams_anisette_ihdrs, (IMP*)&orig_ams_anisette_ihdrs);
+    added += hook_method("AMSAnisette", "handleResponse:type:bag:account:", true, (IMP)hook_ams_ani_handle_resp, (IMP*)&orig_ams_ani_handle_resp);
+    added += hook_method("AMSAnisette", "_handleActionName:actionData:account:type:bag:", true, (IMP)hook_ams_ani_handle_action, (IMP*)&orig_ams_ani_handle_action);
+    added += hook_method("AMSAnisette", "_eraseProvisioningForType:account:", true, (IMP)hook_ams_ani_erase, (IMP*)&orig_ams_ani_erase);
+    added += hook_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:", true, (IMP)hook_ams_ani_sync, (IMP*)&orig_ams_ani_sync);
+    added += hook_method("AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:", false, (IMP)hook_ams_prov_start, (IMP*)&orig_ams_prov_start);
+    added += hook_method("AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:", false, (IMP)hook_ams_prov_finish, (IMP*)&orig_ams_prov_finish);
   }
 
   if (g_is_installd) {
@@ -6854,6 +7000,10 @@ bool name_in(const char* name, const char* const* list, size_t count) {
 
 }  // namespace
 
+extern "C" void auth_compat_log_cstr(const char* msg) {
+  if (msg) logf("%s", msg);
+}
+
 __attribute__((constructor))
 static void auth_compat_init(void) {
   const char* p = getprogname();
@@ -6863,6 +7013,7 @@ static void auth_compat_init(void) {
       "akd", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
@@ -6882,10 +7033,13 @@ static void auth_compat_init(void) {
   g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
   g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 
-  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore;
+  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
+                      strcmp(g_proc, "AuthKitUIService") == 0 ||
+                      strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
+                      strcmp(g_proc, "AuthorizationPromptService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
-  g_wants_icloud_align = g_wants_aa_hooks;
+  g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
   if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;

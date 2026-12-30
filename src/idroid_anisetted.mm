@@ -1212,7 +1212,7 @@ class AuthState {
                             int* status_out, std::string* err_out, bool* needs_auth_out,
                             std::vector<uint64_t>* bundle_out) {
     plist_out.clear();
-    bundle_out->clear();
+    if (bundle_out) bundle_out->clear();
     if (status_out) *status_out = 500;
     if (needs_auth_out) *needs_auth_out = false;
 
@@ -1315,10 +1315,11 @@ class AuthState {
              static_cast<unsigned long long>(itemId), cc.c_str(),
              evid.empty() ? "none" : evid.c_str());
         if (evid.empty()) {
-          *bundle_out = lookup_bundle_items(itemId, cc);
-          if (!bundle_out->empty()) {
+          std::vector<uint64_t> bundle_items = lookup_bundle_items(itemId, cc);
+          if (!bundle_items.empty()) {
             logf("CFG    item=%llu is a bundle of %zu apps",
-                 static_cast<unsigned long long>(itemId), bundle_out->size());
+                 static_cast<unsigned long long>(itemId), bundle_items.size());
+            if (bundle_out) *bundle_out = std::move(bundle_items);
             if (status_out) *status_out = 502;
             if (err_out) *err_out = "app_bundle";
             return false;
