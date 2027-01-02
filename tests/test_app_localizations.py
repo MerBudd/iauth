@@ -34,8 +34,12 @@ class AppLocalizations(unittest.TestCase):
         app = (ROOT / "src/idroid_importer.m").read_text(encoding="utf-8")
         used = set(re.findall(r"IDroidText\(@" + STRING, app))
         hook = (ROOT / "src/auth_compat.mm").read_text(encoding="utf-8")
-        body = hook[hook.index("static id ask_for_configurator_sign_in(id response) {"):]
-        used |= set(re.findall(r"NSString\* (?:title|body) = @" + STRING, body[:body.index("\n}")]))
+        for function in ("static id ask_for_configurator_sign_in(id response) {",
+                         "static void explain_unsupported_device(UIAlertController* alert) {"):
+            body = hook[hook.index(function):]
+            texts = re.findall(r"NSString\* (?:title|body|guide) = @" + STRING, body[:body.index("\n}")])
+            self.assertGreaterEqual(len(texts), 2)
+            used |= set(texts)
         self.assertGreater(len(used), 70)
         for language in sorted(LANGUAGES):
             with self.subTest(language=language):

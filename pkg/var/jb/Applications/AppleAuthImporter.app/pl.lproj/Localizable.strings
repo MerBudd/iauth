@@ -74,3 +74,5 @@
 "OK" = "OK";
 "Sign In with iAuth" = "Zaloguj się w iAuth";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "Otwórz aplikację iAuth, zaloguj się w sekcji „Aplikacje tylko na iPhone’a” i pobierz tę aplikację ponownie.";
+"iCloud Refused This Device" = "Usługa iCloud odrzuciła to urządzenie";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "Zdarza się to często, gdy konto Apple nigdy nie korzystało z iCloud. Zaloguj się w przeglądarce na icloud.com (icloud.com.cn w przypadku kont z Chin kontynentalnych) i zaakceptuj warunki iCloud, a potem zaloguj się tutaj ponownie.";

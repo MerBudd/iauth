@@ -18,6 +18,7 @@
 // a key without a UI: import, status, erase, decrypt.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <Foundation/Foundation.h>
 
@@ -598,10 +599,32 @@ bool move_file_private(const char* src, const std::string& dst, std::string* err
   return true;
 }
 
+bool is_retryable_download_failure(NSError* err, long status, bool blocked_redirect) {
+  if (blocked_redirect) return false;
+  if (err) {
+    if (![err.domain isEqualToString:NSURLErrorDomain]) return false;
+    switch (err.code) {
+      case NSURLErrorTimedOut:
+      case NSURLErrorCannotFindHost:
+      case NSURLErrorCannotConnectToHost:
+      case NSURLErrorNetworkConnectionLost:
+      case NSURLErrorDNSLookupFailed:
+      case NSURLErrorNotConnectedToInternet:
+      case NSURLErrorSecureConnectionFailed:
+      case NSURLErrorCannotLoadFromNetwork:
+        return true;
+      default:
+        return false;
+    }
+  }
+  return status == 408 || status == 429 || (status >= 500 && status <= 599);
+}
+
 bool download_to_file(const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
                       const std::string& destination,
                       const std::function<void(uint64_t received, uint64_t total)>& on_progress,
+                      const std::function<bool()>& is_cancelled,
                       std::string* error) {
   @autoreleasepool {
     NSString* url_string = [NSString stringWithUTF8String:url_text.c_str()];
@@ -610,14 +633,6 @@ bool download_to_file(const std::string& url_text,
       if (error) *error = "disallowed source URL";
       return false;
     }
-    NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 120.0;
-    config.timeoutIntervalForResource = 3600.0;
-    config.HTTPShouldSetCookies = NO;
-    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    IDroidFairPlayDownloadDelegate* delegate = [[IDroidFairPlayDownloadDelegate alloc] init];
-    NSURLSession* session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
 
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
@@ -631,69 +646,144 @@ bool download_to_file(const std::string& url_text,
     forHTTPHeaderField:[NSString stringWithUTF8String:kv.first.c_str()]];
     }
 
-    __block std::string local_error;
-    __block long status = 0;
-    __block bool is_http = false;
-    __block bool moved = false;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDownloadTask* task = [session
-        downloadTaskWithRequest:request
-              completionHandler:^(NSURL* location, NSURLResponse* response, NSError* err) {
-                @autoreleasepool {
-                  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                    is_http = true;
-                    status = [(NSHTTPURLResponse*)response statusCode];
-                  }
-                  if (delegate.blockedRedirect) {
-                    local_error = "disallowed redirect URL";
-                  } else if (err) {
-                    const char* dom = err.domain.UTF8String ?: "NSError";
-                    local_error = std::string("download error ") + dom + ":" +
-                                  std::to_string(static_cast<long>(err.code));
-                  } else if (!is_http) {
-                    local_error = "non-HTTP download response";
-                  } else if (status != 200) {
-                    local_error = "download HTTP " + std::to_string(status);
-                  } else if (!location) {
-                    local_error = "download produced no file";
-                  } else {
-                    std::string move_err;
-                    if (!move_file_private(location.fileSystemRepresentation, destination, &move_err)) {
-                      local_error = move_err;
-                    } else {
-                      moved = true;
-                    }
-                  }
-                  dispatch_semaphore_signal(sem);
-                }
-              }];
-    [task resume];
+    constexpr int kMaxAttempts = 4;
     const int64_t deadline = now_ms() + 3600LL * 1000LL;
-    bool finished = false;
-    while (!finished && now_ms() < deadline) {
-      finished = dispatch_semaphore_wait(
-                     sem, dispatch_time(DISPATCH_TIME_NOW, 500 * int64_t(NSEC_PER_MSEC))) == 0;
-      const int64_t received = task.countOfBytesReceived;
-      const int64_t total = task.countOfBytesExpectedToReceive;  // negative when unknown
-      if (received > 0 && total > 0)
-        on_progress(static_cast<uint64_t>(received), static_cast<uint64_t>(total));
+    NSData* resume_data = nil;
+    std::string last_error;
+
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+      if (is_cancelled && is_cancelled()) {
+        if (error) *error = "cancelled";
+        return false;
+      }
+      if (now_ms() >= deadline) {
+        if (error) *error = "download timed out";
+        return false;
+      }
+
+      NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      config.timeoutIntervalForRequest = 120.0;
+      config.timeoutIntervalForResource = 3600.0;
+      config.HTTPShouldSetCookies = NO;
+      config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+      config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+      IDroidFairPlayDownloadDelegate* delegate = [[IDroidFairPlayDownloadDelegate alloc] init];
+      NSURLSession* session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+
+      const bool using_resume = (resume_data.length > 0);
+      NSData* attempt_resume = resume_data;
+      resume_data = nil;
+      const std::string dest_copy = destination;
+      auto aborted = std::make_shared<std::atomic<bool>>(false);
+
+      __block std::string local_error;
+      __block long status = 0;
+      __block bool is_http = false;
+      __block bool moved = false;
+      __block bool retryable = false;
+      __block NSData* next_resume = nil;
+      dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+      void (^completion)(NSURL*, NSURLResponse*, NSError*) =
+          ^(NSURL* location, NSURLResponse* response, NSError* err) {
+            @autoreleasepool {
+              if (aborted->load(std::memory_order_acquire)) {
+                dispatch_semaphore_signal(sem);
+                return;
+              }
+              if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                is_http = true;
+                status = [(NSHTTPURLResponse*)response statusCode];
+              }
+              if (delegate.blockedRedirect) {
+                local_error = "disallowed redirect URL";
+              } else if (err) {
+                const char* dom = err.domain.UTF8String ?: "NSError";
+                local_error = std::string("download error ") + dom + ":" +
+                              std::to_string(static_cast<long>(err.code));
+                retryable = is_retryable_download_failure(err, status, false);
+                id rd = err.userInfo[NSURLSessionDownloadTaskResumeData];
+                if ([rd isKindOfClass:[NSData class]] && [(NSData*)rd length] > 0) {
+                  next_resume = (NSData*)rd;
+                }
+              } else if (!is_http) {
+                local_error = "non-HTTP download response";
+                retryable = true;
+              } else if (status != 200 && !(using_resume && status == 206)) {
+                local_error = "download HTTP " + std::to_string(status);
+                retryable = is_retryable_download_failure(nil, status, false) ||
+                            (using_resume && (status == 400 || status == 416));
+              } else if (!location) {
+                local_error = "download produced no file";
+                retryable = true;
+              } else {
+                std::string move_err;
+                if (!move_file_private(location.fileSystemRepresentation, dest_copy, &move_err)) {
+                  local_error = move_err;
+                } else {
+                  moved = true;
+                }
+              }
+              dispatch_semaphore_signal(sem);
+            }
+          };
+
+      NSURLSessionDownloadTask* task = using_resume
+          ? [session downloadTaskWithResumeData:attempt_resume completionHandler:completion]
+          : [session downloadTaskWithRequest:request completionHandler:completion];
+      [task resume];
+
+      bool finished = false;
+      bool cancelled = false;
+      while (!finished && now_ms() < deadline) {
+        if (is_cancelled && is_cancelled()) {
+          cancelled = true;
+          break;
+        }
+        finished = dispatch_semaphore_wait(
+                       sem, dispatch_time(DISPATCH_TIME_NOW, 500 * int64_t(NSEC_PER_MSEC))) == 0;
+        const int64_t received = task.countOfBytesReceived;
+        const int64_t total = task.countOfBytesExpectedToReceive;  // negative when unknown
+        if (received > 0 && total > 0)
+          on_progress(static_cast<uint64_t>(received), static_cast<uint64_t>(total));
+      }
+      if (cancelled) {
+        aborted->store(true, std::memory_order_release);
+        [task cancel];
+        [session invalidateAndCancel];
+        if (error) *error = "cancelled";
+        return false;
+      }
+      if (!finished) {
+        aborted->store(true, std::memory_order_release);
+        [task cancel];
+        [session invalidateAndCancel];
+        if (error) *error = "download timed out";
+        return false;
+      }
+      [session finishTasksAndInvalidate];
+
+      if (local_error.empty() && moved) return true;
+      last_error = local_error.empty() ? "download did not finish" : local_error;
+      if (!retryable || attempt >= kMaxAttempts || now_ms() >= deadline) {
+        if (error) *error = last_error;
+        return false;
+      }
+      resume_data = next_resume;
+      const int backoff_ms = 2000 * (1 << (attempt - 1));  // 2s, 4s, 8s
+      logf("RETRY  download attempt=%d/%d err=\"%s\" resume=%d wait=%dms",
+           attempt + 1, kMaxAttempts, last_error.c_str(), resume_data.length > 0 ? 1 : 0, backoff_ms);
+      const int64_t wake_at = std::min(deadline, now_ms() + backoff_ms);
+      while (now_ms() < wake_at) {
+        if (is_cancelled && is_cancelled()) {
+          if (error) *error = "cancelled";
+          return false;
+        }
+        usleep(200000);
+      }
     }
-    if (!finished) {
-      [task cancel];
-      [session invalidateAndCancel];
-      if (error) *error = "download timed out";
-      return false;
-    }
-    [session finishTasksAndInvalidate];
-    if (!local_error.empty()) {
-      if (error) *error = local_error;
-      return false;
-    }
-    if (!moved) {
-      if (error) *error = "download did not finish";
-      return false;
-    }
-    return true;
+    if (error) *error = last_error.empty() ? "download did not finish" : last_error;
+    return false;
   }
 }
 
@@ -910,7 +1000,8 @@ void job_worker(std::string id, std::string url_text,
       job.source_total = total;
       update_job_if_active(id, job);
     };
-    bool downloaded = download_to_file(url_text, headers, source, on_progress, &err);
+    auto is_cancelled = [&]() { return !job_is_active(id); };
+    bool downloaded = download_to_file(url_text, headers, source, on_progress, is_cancelled, &err);
     if (!job_is_active(id)) {
       cleanup_temp();
       unlink(output.c_str());
@@ -1067,6 +1158,7 @@ struct HttpRequest {
   std::string query;
   std::map<std::string, std::string> headers;
   std::vector<uint8_t> body;
+  bool from_local_client = false;
 };
 
 bool send_all(int fd, const void* data, size_t len) {
@@ -1126,6 +1218,7 @@ bool parse_http_request(int fd, HttpRequest* out) {
       if (pos != std::string_view::npos) {
         header_end = pos + 4;
         std::string hdrs(sv.substr(0, pos));
+        out->from_local_client = idroid::is_local_client_request(hdrs);
         size_t eol = hdrs.find("\r\n");
         if (eol == std::string::npos) return false;
         std::string line = hdrs.substr(0, eol);
@@ -1453,6 +1546,13 @@ void* handle_http_client(void* arg) {
     HttpRequest rq;
     if (!parse_http_request(fd, &rq)) {
       reply_json(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"malformed request"});
+      close(fd);
+      return nullptr;
+    }
+
+    if (!rq.from_local_client) {
+      ipa::secure_zero(rq.body);
+      reply_json(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"forbidden"});
       close(fd);
       return nullptr;
     }

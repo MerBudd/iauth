@@ -74,3 +74,5 @@
 "OK" = "OK";
 "Sign In with iAuth" = "Masuk dengan iAuth";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "Buka app iAuth, masuk di bagian “App khusus iPhone”, lalu unduh app ini lagi.";
+"iCloud Refused This Device" = "iCloud Menolak Perangkat Ini";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "Ini sering terjadi jika Akun Apple belum pernah menggunakan iCloud. Di browser, masuk ke icloud.com (icloud.com.cn untuk akun dari Tiongkok daratan) dan setujui ketentuan iCloud, lalu masuk lagi di sini.";

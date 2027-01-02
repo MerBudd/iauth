@@ -74,3 +74,5 @@
 "OK" = "好";
 "Sign In with iAuth" = "需要在 iAuth 中登录";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "请打开 iAuth App，在“仅限 iPhone 的 App”下登录，然后重新下载此 App。";
+"iCloud Refused This Device" = "iCloud 拒绝了此设备";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "这通常是因为该 Apple 账户从未使用过 iCloud。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意 iCloud 条款，然后回到这里重新登录。";

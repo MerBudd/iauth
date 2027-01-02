@@ -5,6 +5,7 @@
 // MbedTLS 3.6.2 and uses native NSURLSession for HTTPS transport to Apple.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -1212,7 +1213,7 @@ class AuthState {
                             int* status_out, std::string* err_out, bool* needs_auth_out,
                             std::vector<uint64_t>* bundle_out) {
     plist_out.clear();
-    bundle_out->clear();
+    if (bundle_out) bundle_out->clear();
     if (status_out) *status_out = 500;
     if (needs_auth_out) *needs_auth_out = false;
 
@@ -1315,10 +1316,11 @@ class AuthState {
              static_cast<unsigned long long>(itemId), cc.c_str(),
              evid.empty() ? "none" : evid.c_str());
         if (evid.empty()) {
-          *bundle_out = lookup_bundle_items(itemId, cc);
-          if (!bundle_out->empty()) {
+          std::vector<uint64_t> bundle_items = lookup_bundle_items(itemId, cc);
+          if (!bundle_items.empty()) {
             logf("CFG    item=%llu is a bundle of %zu apps",
-                 static_cast<unsigned long long>(itemId), bundle_out->size());
+                 static_cast<unsigned long long>(itemId), bundle_items.size());
+            if (bundle_out) *bundle_out = std::move(bundle_items);
             if (status_out) *status_out = 502;
             if (err_out) *err_out = "app_bundle";
             return false;
@@ -1565,15 +1567,22 @@ class AuthState {
         }
       }
 
-      bool isAuthFail = (failCode == "1008" || failCode == "2034" || failCode == "2042" ||
-                         failCode == "5002" || failMsg == "Your password has changed.");
-      if (isAuthFail) {
+      auto is_auth_failure = [](const std::string& code, const std::string& msg) -> bool {
+        return code == "1008" || code == "2034" || code == "2042" ||
+               code == "5002" || msg == "HTTP 401" || msg == "Your password has changed.";
+      };
+      auto record_auth_failure = [&](const std::string& code, const std::string& msg) {
+        const std::string& reason = !code.empty() ? code : msg;
         anyAuthErr = true;
-        lastErr = "auth failed (" + failCode + ")";
+        lastErr = "auth failed (" + reason + ")";
         if (cred.is_saved) {
-          logf("CFG    saved Configurator token rejected (%s); clearing", failCode.c_str());
+          logf("CFG    saved Configurator token rejected (%s); clearing", reason.c_str());
           erase_configurator_session(cred.token);
         }
+      };
+
+      if (is_auth_failure(failCode, failMsg)) {
+        record_auth_failure(failCode, failMsg);
         continue;
       }
 
@@ -1599,6 +1608,10 @@ class AuthState {
         }
         logf("CFG    volumeStore miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), vFail.c_str(), vMsg.c_str());
+        if (is_auth_failure(vFail, vMsg)) {
+          record_auth_failure(vFail, vMsg);
+          continue;
+        }
       }
 
       // Step 4: fallback DownloadDispatch /r/redownload
@@ -1619,6 +1632,10 @@ class AuthState {
         }
         logf("CFG    redownload miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), rFail.c_str(), rMsg.c_str());
+        if (is_auth_failure(rFail, rMsg)) {
+          record_auth_failure(rFail, rMsg);
+          continue;
+        }
       }
 
       if (!failMsg.empty()) lastErr = failMsg;
@@ -1802,7 +1819,12 @@ class AuthState {
       @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],
       @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],
       @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],
-      @"X-Apple-Client-App-Name": @"Setup",
+      @"Accept": @"text/x-xml-plist",
+      @"X-Apple-Client-App-Name": @"Xcode",
+      @"X-Apple-I-Client-Bundle-Id": @"com.apple.dt.Xcode",
+      @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+      @"X-Xcode-Version": @"27.0 (27A5218g)",
+      @"X-Apple-I-SRL-NO": [NSString stringWithUTF8String:serial_number_.c_str()],
       @"X-Apple-I-Client-Time": [NSString stringWithUTF8String:ctime.c_str()],
       @"X-Apple-I-TimeZone": @"UTC",
       @"X-Apple-Locale": @"en_US",
@@ -2372,6 +2394,13 @@ void* handle_http_client(void* arg) {
       req_body.assign(buf.begin() + hdr_end, buf.begin() + hdr_end + take);
     }
 
+    const std::string_view head(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (!idroid::is_local_client_request(head)) {
+      write_json(fd, 403, "Forbidden", @{@"error": @"forbidden"});
+      close(fd);
+      return nullptr;
+    }
+
     if (method == "GET" && path == "/health") {
       write_json(fd, 200, "OK", g_state->health());
     } else if (method == "GET" && (path == "/" || path == "/v1/anisette" || path == "/anisette" || path == "/reprovision")) {
@@ -2396,7 +2425,7 @@ void* handle_http_client(void* arg) {
         write_json(fd, 503, "Service Unavailable",
                    @{@"error": [NSString stringWithUTF8String:err.c_str()]});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/store/erase") {
+    } else if (method == "POST" && path == "/store/erase") {
       g_state->erase_store_amd();
       write_json(fd, 200, "OK", @{@"erased": @YES});
     } else if (method == "POST" && path == "/store/start") {
@@ -2441,7 +2470,7 @@ void* handle_http_client(void* arg) {
       } else {
         write_json(fd, 405, "Method Not Allowed", @{@"error": @"method not allowed"});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/md/erase") {
+    } else if (method == "POST" && path == "/md/erase") {
       uint64_t dsid = strtoull(query_param(target, "dsid").c_str(), nullptr, 10);
       if (dsid == 0) {
         write_json(fd, 400, "Bad Request", @{@"error": @"missing dsid"});

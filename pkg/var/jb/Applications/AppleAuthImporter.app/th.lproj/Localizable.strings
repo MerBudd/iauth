@@ -74,3 +74,5 @@
 "OK" = "ตกลง";
 "Sign In with iAuth" = "ลงชื่อเข้าด้วย iAuth";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "เปิดแอป iAuth ลงชื่อเข้าที่ “แอปสำหรับ iPhone เท่านั้น” แล้วดาวน์โหลดแอปนี้อีกครั้ง";
+"iCloud Refused This Device" = "iCloud ปฏิเสธอุปกรณ์นี้";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "มักเกิดขึ้นเมื่อบัญชี Apple ไม่เคยใช้ iCloud มาก่อน ให้ลงชื่อเข้าที่ icloud.com ในเบราว์เซอร์ (icloud.com.cn สำหรับบัญชีจากจีนแผ่นดินใหญ่) และยอมรับข้อกำหนดของ iCloud แล้วลงชื่อเข้าที่นี่อีกครั้ง";
