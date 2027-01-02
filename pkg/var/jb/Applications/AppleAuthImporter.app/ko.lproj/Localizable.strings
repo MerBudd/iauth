@@ -74,3 +74,5 @@
 "OK" = "확인";
 "Sign In with iAuth" = "iAuth로 로그인";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "iAuth 앱을 열고 ‘iPhone 전용 앱’에서 로그인한 다음 이 앱을 다시 다운로드하십시오.";
+"iCloud Refused This Device" = "iCloud에서 이 기기를 거부함";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "iCloud를 사용한 적이 없는 Apple 계정에서 자주 발생합니다. 브라우저에서 icloud.com(중국 본토 계정은 icloud.com.cn)에 로그인하여 iCloud 약관에 동의한 다음 여기에서 다시 로그인하십시오.";

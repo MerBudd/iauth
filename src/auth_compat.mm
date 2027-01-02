@@ -11,6 +11,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import <UIKit/UIKit.h>  // Types only: UIKit isn't linked, as most of these processes have no UI.
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -25,6 +26,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <memory>
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -34,6 +36,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 @interface IDroidNoRedirectDelegate : NSObject <NSURLSessionTaskDelegate>
@@ -457,6 +460,9 @@ bool url_is_icloud_host(NSString* urlStr) {
          [host isEqualToString:@"icloud.com.cn"] || [host hasSuffix:@".icloud.com.cn"];
 }
 
+// Where accountsd fetches the service tokens again when it renews an Apple Account in the background.
+static NSString* const kPrefpaneDelegatesPath = @"/setup/prefpane/loginDelegates";
+
 bool url_is_aa_token_exchange(NSString* urlStr) {
   if (!url_is_icloud_host(urlStr)) return false;
   NSURL* u = [NSURL URLWithString:urlStr];
@@ -467,6 +473,7 @@ bool url_is_aa_token_exchange(NSString* urlStr) {
     return false;
   }
   return [path hasPrefix:@"/setup/iosbuddy/loginDelegates"] ||
+         [path hasPrefix:kPrefpaneDelegatesPath] ||
          [path hasPrefix:@"/setup/signin/v2/login"] ||
          [path hasPrefix:@"/setup/account/loginOrCreateAccount"];
 }
@@ -504,6 +511,15 @@ id dict_get_ci(NSDictionary* dict, NSString* key) {
   return nil;
 }
 
+static bool url_is_rui_settings_request(NSString* urlStr) {
+  if (![urlStr isKindOfClass:[NSString class]]) return false;
+  NSURL* u = [NSURL URLWithString:urlStr];
+  return ([[u.host lowercaseString] isEqualToString:@"gsa.apple.com"] &&
+          [u.path hasPrefix:@"/appleid/settings/"]);
+}
+static NSString* rui_ios_client_info(void) {
+  return @"<iPhone14,7> <iPhone OS;27.2.1;24B156> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+}
 void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, const char* tag) {
   if (!mreq) return;
   NSString* urlStr = mreq.URL.absoluteString;
@@ -525,7 +541,13 @@ void apply_gsa_identity_to_mreq(NSMutableURLRequest* mreq, NSDictionary* hdrs, c
       ![did isKindOfClass:[NSString class]] || did.length == 0) {
     return;
   }
-  [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+  if (url_is_rui_settings_request(urlStr)) {
+    [mreq setValue:rui_ios_client_info() forHTTPHeaderField:@"X-MMe-Client-Info"];
+    // 无效的 X-Apple-GS-Token 在 iOS 客户端路径会触发 401“无法连接至 iCloud”。
+    [mreq setValue:nil forHTTPHeaderField:@"X-Apple-GS-Token"];
+  } else {
+    [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+  }
   [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
   [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
   if (isIcloud) {
@@ -1209,21 +1231,13 @@ static void hook_br_did_change(id, SEL, id, int changeType, id, id) {
 }
 
 static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
-// Under the mutex, for each account: when it was last renewed (monotonic ms), how many further
-// requests have been answered from that since, and for how long (ms) they are.
+// Under the mutex, for each root AppleAccount: when it was last renewed (monotonic ms), and how
+// many further requests have been answered from that since.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
-constexpr int64_t kRenewFreshMs = 60000;
-constexpr int64_t kRenewFreshMaxMs = 15 * 60000;
+static NSMutableDictionary<NSString*, NSNumber*>* g_aa_renew_failed = nil;
+constexpr int64_t kRenewFreshMs = 600000;
+constexpr int64_t kRenewFailBackoffMs = 600000;
 constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
-
-// How long background requests are answered from a renewal made at `now`. cloudd can ask again after every
-// successful one, and each is a full sign-in at Apple, so the time doubles while that goes on.
-static int64_t next_renew_fresh_ms(int64_t last, int64_t fresh, int64_t now) {
-  const int64_t gap = now - last;
-  if (gap < fresh) return fresh;  // the same renewal reported to another client, or one from Settings
-  if (gap >= 2 * fresh) return kRenewFreshMs;
-  return fresh * 2 < kRenewFreshMaxMs ? fresh * 2 : kRenewFreshMaxMs;
-}
 
 static NSString* acct_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
@@ -1237,6 +1251,17 @@ static NSString* acct_parent_type_ident(id account) {
   return acct_type_ident(parent);
 }
 
+static NSString* acct_root_aa_ident(id account) {
+  if (account && [account respondsToSelector:sel_registerName("parentAccount")]) {
+    id parent = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
+    if (parent && [acct_type_ident(parent) isEqualToString:@"com.apple.account.AppleAccount"]) {
+      NSString* pid = acct_ident(parent);
+      if (pid) return pid;
+    }
+  }
+  return acct_ident(account);
+}
+
 static void (*orig_acd_renew)(id, SEL, id, id, id) = nullptr;
 static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
   NSString* acctType = acct_type_ident(account);
@@ -1247,7 +1272,7 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
               [acctType isEqualToString:@"com.apple.account.DeviceLocator"] ||
               [acctType isEqualToString:@"com.apple.account.FindMyFriends"];
   if (isAA) {
-    NSString* acctIdent = acct_ident(account);
+    NSString* rootIdent = acct_root_aa_ident(account);
     id client = [self respondsToSelector:sel_registerName("client")]
         ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
     NSString* bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
@@ -1278,12 +1303,25 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
       }
       return;
     }
+    if (!is_interactive && !get_cached_gsa_identity(nullptr, nullptr, nullptr)) {
+      // Without idroid-anisetted no renewal can work, and AuthKit reports that as "rejected": the
+      // credentials then count as bad, and iOS asks for the password even once the daemon is back.
+      logf("ACD renewCredentials postponed, no anisette: client=%s type=%s", cstr, acctType.UTF8String ?: "?");
+      if (comp) {
+        void (^cb)(NSNumber*, NSError*) = comp;
+        cb(@(2), [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil]);  // ...ResultFailed
+      }
+      return;
+    }
     if (!is_interactive) {
+      int64_t now = monotonic_ms();
       pthread_mutex_lock(&g_aa_renew_mu);
-      NSArray<NSNumber*>* last = acctIdent ? g_aa_renewed[acctIdent] : nil;
-      bool recent = last != nil && monotonic_ms() - last[0].longLongValue < last[2].longLongValue;
+      NSArray<NSNumber*>* last = rootIdent ? g_aa_renewed[rootIdent] : nil;
+      bool recent = last != nil && now - last[0].longLongValue < kRenewFreshMs;
       long long answers = recent ? last[1].longLongValue + 1 : 0;
-      if (recent) g_aa_renewed[acctIdent] = @[ last[0], @(answers), last[2] ];
+      if (recent) g_aa_renewed[rootIdent] = @[ last[0], @(answers) ];
+      NSNumber* lastFail = (!recent && rootIdent) ? g_aa_renew_failed[rootIdent] : nil;
+      bool recentFail = lastFail != nil && now - lastFail.longLongValue < kRenewFailBackoffMs;
       pthread_mutex_unlock(&g_aa_renew_mu);
       if (recent) {
         static std::atomic<uint32_t> s_bg_drop{0};
@@ -1299,32 +1337,44 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         }
         return;
       }
-      // Strip ShouldForce from background daemons so accountsd's own ACRateLimiter applies.
-      if ([options isKindOfClass:[NSDictionary class]] && ((NSDictionary*)options)[@"ShouldForce"]) {
-        NSMutableDictionary* m = [(NSDictionary*)options mutableCopy];
-        [m removeObjectForKey:@"ShouldForce"];
-        options = m;
+      if (recentFail) {
+        static std::atomic<uint32_t> s_bg_fail_drop{0};
+        uint32_t n = s_bg_fail_drop.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n % 100) == 0) {
+          logf("ACD renewCredentials backoff after recent failure #%u client=%s type=%s",
+               n, cstr, acctType.UTF8String ?: "?");
+        }
+        if (comp) {
+          void (^cb)(NSNumber*, NSError*) = comp;
+          cb(@(1), nil);  // ACAccountCredentialRenewResultRejected (signals backoff)
+        }
+        return;
       }
+      // Strip ShouldForce and avoid UI prompts for background daemons so they neither bypass
+      // accountsd's own ACRateLimiter nor pop up blocking modal password alerts.
+      NSMutableDictionary* m = [options isKindOfClass:[NSDictionary class]]
+          ? [(NSDictionary*)options mutableCopy]
+          : [NSMutableDictionary dictionaryWithCapacity:2];
+      [m removeObjectForKey:@"ShouldForce"];
+      m[@"ShouldAvoidUI"] = @YES;
+      options = m;
     }
     NSString* typeCopy = [acctType copy];
     void (^origCb)(NSNumber*, NSError*) = comp;
     void (^wrap)(NSNumber*, NSError*) = ^(NSNumber* resObj, NSError* err) {
       long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
-      if (rv == 0L) {
-        pthread_mutex_lock(&g_aa_renew_mu);
-        if (acctIdent) {
+      pthread_mutex_lock(&g_aa_renew_mu);
+      if (rootIdent) {
+        if (rv == 0L) {
           if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
-          NSArray<NSNumber*>* last = g_aa_renewed[acctIdent];
-          const int64_t now = monotonic_ms();
-          const int64_t fresh = last ? next_renew_fresh_ms(last[0].longLongValue, last[2].longLongValue, now)
-                                     : kRenewFreshMs;
-          if (last && fresh > last[2].longLongValue) {
-            logf("ACD renewals of one account keep coming: next in %llds or later", static_cast<long long>(fresh / 1000));
-          }
-          g_aa_renewed[acctIdent] = @[ @(now), @0, @(fresh) ];
+          g_aa_renewed[rootIdent] = @[ @(monotonic_ms()), @0 ];
+          [g_aa_renew_failed removeObjectForKey:rootIdent];
+        } else if (!is_interactive) {
+          if (!g_aa_renew_failed) g_aa_renew_failed = [NSMutableDictionary dictionaryWithCapacity:4];
+          g_aa_renew_failed[rootIdent] = @(monotonic_ms());
         }
-        pthread_mutex_unlock(&g_aa_renew_mu);
       }
+      pthread_mutex_unlock(&g_aa_renew_mu);
       logf("ACD renewCredentials client=%s type=%s res=%ld err=%s:%ld",
            clientTag.UTF8String ?: "unknown", typeCopy.UTF8String ?: "?", rv,
            (err && err.domain.UTF8String) ? err.domain.UTF8String : "none",
@@ -1576,6 +1626,7 @@ static void align_webview_request(NSMutableURLRequest* req) {
 
 static void (*orig_ak_srl_sign_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_ak_srl_sign_req(id self, SEL _cmd, NSMutableURLRequest* req) {
+  align_webview_request(req);
   if (orig_ak_srl_sign_req) orig_ak_srl_sign_req(self, _cmd, req);
   align_webview_request(req);
 }
@@ -1584,6 +1635,7 @@ static void hook_ak_srl_sign_req(id self, SEL _cmd, NSMutableURLRequest* req) {
 static void (*orig_ak_srl_sign_req_comp)(id, SEL, NSMutableURLRequest*, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest* req,
                                       void (^completion)(BOOL, NSError*)) {
+  align_webview_request(req);
   if (orig_ak_srl_sign_req_comp) {
     void (^cb)(BOOL, NSError*) = completion ? [completion copy] : nil;
     orig_ak_srl_sign_req_comp(self, _cmd, req, ^(BOOL ok, NSError* err) {
@@ -1591,13 +1643,13 @@ static void hook_ak_srl_sign_req_comp(id self, SEL _cmd, NSMutableURLRequest* re
       if (cb) cb(ok, err);
     });
   } else {
-    align_webview_request(req);
     if (completion) completion(YES, nil);
   }
 }
 
 static void (*orig_ak_srl_sign_common)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req) {
+  align_webview_request(req);
   if (orig_ak_srl_sign_common) orig_ak_srl_sign_common(self, _cmd, req);
   align_webview_request(req);
 }
@@ -1766,6 +1818,15 @@ static id align_aa_token_exchange_req(id reqObj, const char* tag) {
     [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
     [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
   }
+  // Unlike the sign-in requests, this one does not pass through an Absinthe signer, so sign it here.
+  if ([mreq.URL.path hasPrefix:kPrefpaneDelegatesPath] &&
+      [mreq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"] == nil) {
+    NSData* sig = fetch_nac_relay_sig(mreq.HTTPBody ?: [NSData data]);
+    if (sig.length > 0) {
+      [mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+    }
+    logf("%s prefpane NAC sig=%lu", tag, static_cast<unsigned long>(sig.length));
+  }
   NSString* hkeys = join_key_names(mreq.allHTTPHeaderFields);
   NSString* auth = [mreq valueForHTTPHeaderField:@"Authorization"];
   NSString* authScheme = @"none";
@@ -1890,25 +1951,33 @@ static void hook_aa_ctx_appleid_hdrs(id self, SEL _cmd, id session, id task, id 
   });
 }
 
-// Names like ICLOUD_UNSUPPORTED_DEVICE in the text of a refusal. Only these are logged: the rest of
-// the text may name the account.
-static NSString* refusal_codes(NSDictionary* body) {
-  static NSRegularExpression* re = nil;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    re = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\w.@+-])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![\\w@+-]|\\.\\w)"
-                                                   options:0 error:nil];
-  });
-  NSMutableOrderedSet<NSString*>* codes = [NSMutableOrderedSet orderedSet];
-  for (id key in body) {
-    id value = body[key];
-    if (![value isKindOfClass:[NSString class]]) continue;
-    NSString* text = (NSString*)value;
-    for (NSTextCheckingResult* m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
-      if (m.range.length <= 64 && codes.count < 4) [codes addObject:[text substringWithRange:m.range]];
-    }
+// The prefpane answer names the account only inside its delegates, but AppleAccount reads a "dsid" at
+// the top, as the iosbuddy answer has it. Returns the answer with that added, or `data` as it was.
+static id add_delegates_dsid(id httpResponse, id data) {
+  if (![httpResponse isKindOfClass:[NSHTTPURLResponse class]] || ![data isKindOfClass:[NSData class]]) return data;
+  NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
+  NSData* body = (NSData*)data;
+  if (hr.statusCode != 200 || ![hr.URL.path hasPrefix:kPrefpaneDelegatesPath] ||
+      body.length == 0 || body.length >= 262144) {
+    return data;
   }
-  return codes.count > 0 ? [codes.array componentsJoinedByString:@","] : @"none";
+  NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+  id root = [NSPropertyListSerialization propertyListWithData:body options:0 format:&fmt error:nil];
+  if (![root isKindOfClass:[NSDictionary class]] || root[@"dsid"] != nil) return data;
+  auto as_dict = [](id o) -> NSDictionary* { return [o isKindOfClass:[NSDictionary class]] ? o : nil; };
+  NSDictionary* info = as_dict(as_dict(as_dict(as_dict(root[@"delegates"])[@"com.apple.mobileme"])
+                                           [@"service-data"])[@"appleAccountInfo"]);
+  id dsid = info[@"dsid"] ?: info[@"dsPrsID"];
+  if ([dsid isKindOfClass:[NSNumber class]]) dsid = [dsid stringValue];
+  if (![dsid isKindOfClass:[NSString class]] || [(NSString*)dsid length] == 0) {
+    logf("AAResponse prefpane delegates without a dsid");
+    return data;
+  }
+  NSMutableDictionary* patched = [root mutableCopy];
+  patched[@"dsid"] = dsid;
+  NSData* out = [NSPropertyListSerialization dataWithPropertyList:patched format:fmt options:0 error:nil];
+  logf("AAResponse prefpane delegates: added dsid ok=%d", out.length > 0 ? 1 : 0);
+  return out.length > 0 ? out : data;
 }
 
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
@@ -1918,6 +1987,7 @@ __attribute__((ns_returns_retained))
 static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd,
                                   id httpResponse, id data, id mediaType) {
   if (!orig_aa_resp_init_media) return nil;
+  data = add_delegates_dsid(httpResponse, data);
   id ret = orig_aa_resp_init_media(self, _cmd, httpResponse, data, mediaType);
   if (ret && [httpResponse isKindOfClass:[NSHTTPURLResponse class]]) {
     NSHTTPURLResponse* hr = (NSHTTPURLResponse*)httpResponse;
@@ -1937,23 +2007,18 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
-    NSString* codes = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) {
-        bkeys = join_key_names((NSDictionary*)pl);
-        // iCloud also refuses inside an HTTP 200, with a status of its own.
-        if (httpSt >= 400 || (plistSt != 0 && plistSt != -9999)) codes = refusal_codes((NSDictionary*)pl);
-      }
+      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s codes=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
-         mmeErr.UTF8String ?: "none", codes.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
+         mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
   }
   return ret;
@@ -2324,6 +2389,9 @@ static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
   logf("rewrite buyProduct item=%lld as a redownload", [item longLongValue]);
 }
 
+static bool dd_is_buy_path(NSString* path);
+static bool dd_is_store_buy_host(NSString* host);
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2334,15 +2402,11 @@ static id rewrite_store_request(id req) {
   if (!url || !method || !host || !path) return req;
   if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) return req;
 
-  // 1) buyProduct on *-buy.itunes.apple.com:
+  // 1) buyProduct on *-buy.itunes.apple.com and confirmBuy on *-buylite.itunes.apple.com:
   //    Use MacAppStore (dt:1) UA to match our SAP-200 / mz_at0 / X-Token (dt:1) session and
   //    12-hex store_guid + kbsync(hardware6). Live-verified to return HTTP 200 st=0 songs=1
   //    dp=0 (plaintext universal iOS IPA from iosapps.itunes.apple.com) + sinfs=1!
-  if (g_is_appstored &&
-      ([host.lowercaseString isEqualToString:@"buy.itunes.apple.com"] ||
-       [host.lowercaseString hasSuffix:@"-buy.itunes.apple.com"]) &&
-      ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-       [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+  if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {
     NSMutableURLRequest* mreq = [urlReq mutableCopy];
     if (!mreq) return req;
     [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];
@@ -2350,6 +2414,25 @@ static id rewrite_store_request(id req) {
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
     logf("rewrite POST %s User-Agent -> MacAppStore (dt:1)", path.UTF8String ?: "/");
     rewrite_buy_as_redownload(mreq);
+    return mreq;
+  }
+
+  // 1b) Subscription offers: the bag marks /offers/device as an Absinthe request on the buy
+  //     hosts, but accountsd sends it without X-MMe-Nas-Qualify (AMS' own signer isn't hooked).
+  //     Sign the exact body through idroid-nacd, as the prefpane/loginDelegates hooks do.
+  NSString* hostLow = host.lowercaseString;
+  if (([hostLow isEqualToString:@"buy.itunes.apple.com"] ||
+       [hostLow hasSuffix:@"-buy.itunes.apple.com"]) &&
+      [path isEqualToString:@"/commerce/account/subscription/offers/device"]) {
+    if ([urlReq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"] != nil) return req;
+    NSMutableURLRequest* mreq = [urlReq mutableCopy];
+    if (!mreq) return req;
+    NSData* sig = fetch_nac_relay_sig(mreq.HTTPBody ?: [NSData data]);
+    if (sig.length > 0) {
+      [mreq setValue:[sig base64EncodedStringWithOptions:0] forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+    }
+    logf("rewrite offers/device NAC sig=%lu body=%lu", static_cast<unsigned long>(sig.length),
+         static_cast<unsigned long>(mreq.HTTPBody.length));
     return mreq;
   }
 
@@ -2364,8 +2447,8 @@ static id rewrite_store_request(id req) {
   if (mode == AuthNativeMode::kMacFast || mode == AuthNativeMode::kFast) {
     NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if (!comps) return req;
-    // Without the trailing slash Apple may answer with a redirect. NSURL.path leaves the slash out.
-    comps.path = @"/auth/v1/native/fast/";
+    // Apple 301-redirects the slashed path and AMS treats the redirect as a sign-in failure; the canonical path has no trailing slash.
+    comps.path = @"/auth/v1/native/fast";
     if (!comps.URL) return req;
     mreq.URL = comps.URL;
     if (mode == AuthNativeMode::kMacFast) {
@@ -2374,9 +2457,9 @@ static id rewrite_store_request(id req) {
       if (get_cached_gsa_identity(nullptr, nullptr, &lu) && lu.length > 0) {
         [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
       }
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/ + MacAppStore (dt:1)");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast + MacAppStore (dt:1)");
     } else {
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast");
     }
     return mreq;
   }
@@ -2691,6 +2774,7 @@ static bool is_incompatible_buy_response(NSDictionary* pd) {
       @"not compatible", @"incompatible", @"not available for mac",
       @"requires ios", @"requires iphone", @"not supported on this",
       @"不兼容", @"不相容", @"不支持此设备", @"不支持此装置", @"不支援此裝置",
+      @"互換性がありません", @"互換性がない",
       @"mzbuy.incompatible", @"incompatibledevice", @"devicenotsupported",
       @"notsupportedondevice", @"app not compatible",
       // The app needs a newer macOS than kMacStoreBuyUA names; its iPhone build does not.
@@ -2781,16 +2865,41 @@ constexpr int64_t kConfiguratorBootstrapDelayMs = 3000;
 // took them for up to 10 minutes and refused them after 23, so an older one is renewed when it can be.
 constexpr long long kConfiguratorSessionFreshSec = 600;
 
-// GET /v1/configurator/status, true only when the daemon answers that there is no session.
-static bool configurator_signed_out() {
+static NSDictionary* configurator_status() {
   int st = 0;
   std::vector<uint8_t> resp;
   if (!local_http("GET", "/v1/configurator/status", nullptr, nullptr, 0, &st, resp) || st != 200 || resp.empty()) {
-    return false;
+    return nil;
   }
   id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                               options:0 error:nil];
-  return [status isKindOfClass:[NSDictionary class]] && status[@"authenticated"] && ![status[@"authenticated"] boolValue];
+  return [status isKindOfClass:[NSDictionary class]] ? status : nil;
+}
+
+// A saved session is not enough: Apple refuses it once it is no longer fresh, and the daemon
+// reports age -1 for one loaded from disk. Either way the user has to sign in again in iAuth.
+static bool configurator_needs_sign_in() {
+  NSDictionary* status = configurator_status();
+  if (!status || !status[@"authenticated"]) return false;
+  if (![status[@"authenticated"] boolValue]) return true;
+  id ageObj = status[@"age"];
+  const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+  return age < 0 || age >= kConfiguratorSessionFreshSec;
+}
+
+// The daemon wraps an upstream refusal as "HTTP 502 (HTTP 401)"; that is still an auth failure.
+static bool configurator_auth_error(NSString* err) {
+  return [err hasPrefix:@"HTTP 401"] || [err containsString:@"(HTTP 401)"];
+}
+
+// The iAuth app has no button to clear a stale Configurator session. Do it here once Apple has
+// refused it, so the next sign-in starts clean instead of reusing the dead session forever.
+static void configurator_erase_stale_session() {
+  int st = 0;
+  std::vector<uint8_t> resp;
+  if (local_http("POST", "/v1/configurator/erase", nullptr, nullptr, 0, &st, resp) && st == 200) {
+    logf("Configurator stale session erased");
+  }
 }
 
 // The App Store just checked the password. If Apple accepted it, or only turned the check away, accountsd
@@ -2808,7 +2917,12 @@ static bool wait_for_configurator_session() {
     id status = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:resp.data() length:resp.size()]
                                                 options:0 error:nil];
     if (![status isKindOfClass:[NSDictionary class]]) return false;
-    if ([status[@"authenticated"] boolValue]) return true;
+    if ([status[@"authenticated"] boolValue]) {
+      id ageObj = status[@"age"];
+      const long long age = [ageObj isKindOfClass:[NSNumber class]] ? [ageObj longLongValue] : -1;
+      if (age >= 0 && age < kConfiguratorSessionFreshSec) return true;
+      if (![status[@"authenticating"] boolValue]) return false;
+    }
     const bool running = [status[@"authenticating"] boolValue];
     if (begun && !running) return false;  // refused, or it needs a two-factor code
     begun = begun || running;
@@ -2860,7 +2974,8 @@ static bool is_in_app_buy_request(id task) {
 // The iAuth app's own translation of `english`, so the dialog names its section the way the app
 // does. nil if the file can't be read from here or has no such text.
 static NSString* iauth_app_text(NSString* english) {
-  NSBundle* app = [NSBundle bundleWithPath:@(idroid_jbpath("/Applications/AppleAuthImporter.app"))];
+  static const char* const appPath = idroid_jbpath("/Applications/AppleAuthImporter.app");
+  NSBundle* app = [NSBundle bundleWithPath:@(appPath)];
   NSString* lang = [NSBundle preferredLocalizationsFromArray:app.localizations ?: @[]
                                               forPreferences:NSLocale.preferredLanguages].firstObject;
   NSString* path = lang ? [app pathForResource:@"Localizable" ofType:@"strings"
@@ -2883,6 +2998,44 @@ static id ask_for_configurator_sign_in(id response) {
   NSMutableDictionary* copy = [(NSDictionary*)response mutableCopy];
   copy[@"dialog"] = pointer;
   return copy;
+}
+
+// iCloud's refusal reaches the user as an alert that says only "ICLOUD_UNSUPPORTED_DEVICE". Say what
+// usually helps instead, and link to the guide. The code stays in the text, for searches and reports.
+static void explain_unsupported_device(UIAlertController* alert) {
+  NSString* const code = @"ICLOUD_UNSUPPORTED_DEVICE";
+  if (![alert.title containsString:code] && ![alert.message containsString:code]) return;
+  bool chinese = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+  NSString* title = @"iCloud Refused This Device";
+  NSString* body = @"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again.";
+  alert.title = iauth_app_text(title) ?: (chinese ? @"iCloud 拒绝了此设备" : title);
+  alert.message = [NSString stringWithFormat:@"%@\n\n%@", iauth_app_text(body)
+      ?: (chinese ? @"这通常是因为该 Apple 账户从未使用过 iCloud。请先在浏览器中登录 icloud.com（中国大陆账户请使用 icloud.com.cn）并同意 iCloud 条款，然后回到这里重新登录。" : body), code];
+
+  // The sign-in waits for the alert's own button, so the added one has to do that button's work too.
+  UIAlertAction* dismiss = alert.actions.count == 1 ? alert.actions.firstObject : nil;
+  SEL handlerSel = sel_registerName("handler");
+  bool linked = [dismiss respondsToSelector:handlerSel];
+  if (linked) {
+    NSString* guide = @"View Instructions";
+    NSURL* url = [NSURL URLWithString:chinese ? @"https://iauth.cc/zh/troubleshooting/#unsupported-device"
+                                              : @"https://iauth.cc/troubleshooting/#unsupported-device"];
+    [alert addAction:[objc_getClass("UIAlertAction")
+        actionWithTitle:iauth_app_text(guide) ?: (chinese ? @"查看使用说明" : guide)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction*) {
+      void (^original)(UIAlertAction*) = ((id (*)(id, SEL))objc_msgSend)(dismiss, handlerSel);
+      if (original) original(dismiss);
+      [[objc_getClass("UIApplication") sharedApplication] openURL:url options:@{} completionHandler:nil];
+    }]];
+  }
+  logf("explained ICLOUD_UNSUPPORTED_DEVICE alert (guide button=%d)", linked ? 1 : 0);
+}
+
+static void (*orig_present_vc)(id, SEL, id, BOOL, id) = nullptr;
+static void hook_present_vc(id self, SEL _cmd, id presented, BOOL animated, id completion) {
+  if ([presented isKindOfClass:objc_getClass("UIAlertController")]) explain_unsupported_device(presented);
+  orig_present_vc(self, _cmd, presented, animated, completion);
 }
 
 // True when Apple turned the password check away without judging the password: rate limit or outage.
@@ -2969,10 +3122,11 @@ static NSDictionary* answer_for_redownload(uint64_t itemId, uint64_t dsid, NSStr
     }
     logf("Configurator miss after a server error item=%llu err=%s",
          static_cast<unsigned long long>(itemId), err.UTF8String ?: "unknown");
-    if (![err hasPrefix:@"HTTP 401"]) return nil;
+    if (!configurator_auth_error(err)) return nil;
     if (attempt > 0 || !store_password_just_entered() || !wait_for_configurator_session()) break;
   }
-  if (!configurator_signed_out()) return nil;
+  if (!configurator_needs_sign_in()) return nil;
+  configurator_erase_stale_session();
   NSDictionary* dialog = @{@"message": @"", @"explanation": @"", @"defaultButton": @"ok", @"okButtonString": @"OK"};
   id reply = ask_for_configurator_sign_in(@{
     @"failureType": @"", @"customerMessage": @"", @"cancel-purchase-batch": @YES, @"dialog": dialog,
@@ -3138,6 +3292,56 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
       origComp(urlAction);
     };
 
+    // App updates: appstored asks /up/updateProduct with the Mac-spoofed store session, which Apple
+    // rejects as "Fairplay 故障" (status -9999) and the App Store quietly reverts the button. Fetch
+    // the owned app through the Configurator instead and hand its songList answer to the handler.
+    NSString* updPath = pathCopy;
+    NSArray* updSongs = [decodedObj isKindOfClass:[NSDictionary class]]
+        ? ((NSDictionary*)decodedObj)[@"songList"] : nil;
+    if (g_is_appstored && [updPath isEqualToString:@"/up/updateProduct"] &&
+        [decodedObj isKindOfClass:[NSDictionary class]] &&
+        !([updSongs isKindOfClass:[NSArray class]] && updSongs.count > 0)) {
+      uint64_t itemId = 0;
+      uint64_t dsid = 0;
+      NSString* sf = nil;
+      NSString* xtok = nil;
+      NSString* cookieRaw = nil;
+      dd_extract_buy_context_from_task(task, &itemId, nullptr, &dsid, nullptr, &sf, &xtok,
+                                       &cookieRaw, nullptr);
+      if (itemId > 0 && orig_purchase_proto_handle) {
+        logf("updateProduct failed item=%llu -> Configurator acquire", static_cast<unsigned long long>(itemId));
+        id selfStrong = self;
+        id taskStrong = task;
+        id metricsStrong = metrics;
+        id origDecoded = decodedObj;
+        NSString* sfStrong = [sf copy];
+        NSString* xtokStrong = [xtok copy];
+        NSString* ckStrong = [cookieRaw copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          @autoreleasepool {
+            NSDictionary* answer = answer_for_redownload(itemId, dsid, nil, sfStrong, xtokStrong, ckStrong);
+            NSDictionary* synthDict = answer[@"obj"];
+            NSData* synthData = answer[@"data"];
+            if (synthDict && synthData.length > 0) {
+              adopt_configurator_reply(taskStrong, synthData, synthDict, itemId, false);
+              NSArray* songs = [synthDict[@"songList"] isKindOfClass:[NSArray class]]
+                  ? (NSArray*)synthDict[@"songList"] : nil;
+              logf("updateProduct Configurator fallback OK item=%llu songs=%lu bytes=%lu",
+                   static_cast<unsigned long long>(itemId), static_cast<unsigned long>(songs.count),
+                   static_cast<unsigned long>(synthData.length));
+              dd_fairplay_prefetch(synthDict);
+              orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong, synthDict, wrapped);
+            } else {
+              logf("updateProduct Configurator fallback miss item=%llu", static_cast<unsigned long long>(itemId));
+              orig_purchase_proto_handle(selfStrong, _cmd, taskStrong, metricsStrong,
+                                         synthDict ?: origDecoded, wrapped);
+            }
+          }
+        });
+        return;
+      }
+    }
+
     if (g_is_appstored && dd_is_buy_path(path) && httpSt == 500 &&
         ![decodedObj isKindOfClass:[NSDictionary class]]) {
       uint64_t itemId = 0;
@@ -3271,7 +3475,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
               }
               logf("Configurator buyProduct fallback miss (%s) item=%llu err=%s",
                    reasonTag, static_cast<unsigned long long>(itemId), cfgErr.UTF8String ?: "unknown");
-              sessionMissing = [cfgErr hasPrefix:@"HTTP 401"];
+              sessionMissing = configurator_auth_error(cfgErr);
               return false;
             }
           };
@@ -3305,8 +3509,9 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
                 if (acquire()) return;
               }
               id answer = origDecoded;
-              if (isIncompat && configurator_signed_out()) {
-                logf("Configurator session missing: pointing the dialog to the iAuth app");
+              if (isIncompat && configurator_needs_sign_in()) {
+                if (sessionMissing) configurator_erase_stale_session();
+                logf("Configurator session missing or stale: pointing the dialog to the iAuth app");
                 answer = ask_for_configurator_sign_in(origDecoded);
               }
               if (orig_purchase_proto_handle) {
@@ -3579,7 +3784,8 @@ static void dd_set_hdr_ci_if_missing(NSMutableDictionary<NSString*, NSString*>* 
 
 static bool dd_is_buy_path(NSString* path) {
   return [path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"];
+         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/buy/v1/confirmBuy"];
 }
 
 static bool dd_is_buy_host(NSString* host) {
@@ -3587,6 +3793,17 @@ static bool dd_is_buy_host(NSString* host) {
   NSString* low = host.lowercaseString;
   return [low isEqualToString:@"buy.itunes.apple.com"] ||
          ([low hasSuffix:@"-buy.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_buylite_host(NSString* host) {
+  if (!host.length) return false;
+  NSString* low = host.lowercaseString;
+  return [low isEqualToString:@"buylite.itunes.apple.com"] ||
+         ([low hasSuffix:@"-buylite.itunes.apple.com"] && [low hasPrefix:@"p"]);
+}
+
+static bool dd_is_store_buy_host(NSString* host) {
+  return dd_is_buy_host(host) || dd_is_buylite_host(host);
 }
 
 static bool dd_is_cloneable_buy_header(NSString* key) {
@@ -3647,7 +3864,7 @@ static void dd_capture_request(id req) {
   if (dsid > 0ULL) g_dd_dsid = dsid;
   if (dd_is_buy_host(host)) g_dd_buy_host = [host copy];
   if (isBuy) {
-    if (u.absoluteString.length > 0) g_dd_buy_url = [u.absoluteString copy];
+    if (u.absoluteString.length > 0 && dd_is_buy_host(host)) g_dd_buy_url = [u.absoluteString copy];
     NSString* ua = [ur valueForHTTPHeaderField:@"User-Agent"];
     if (ua.length > 0) g_dd_buy_ua = [ua copy];
     NSString* ck = [ur valueForHTTPHeaderField:@"Cookie"];
@@ -3930,7 +4147,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
     NSURLSessionTask* t = (NSURLSessionTask*)task;
     NSURLRequest* ur = t.currentRequest ?: t.originalRequest;
     if ([ur isKindOfClass:[NSURLRequest class]]) {
-      if (ur.URL.host.length > 0) host = ur.URL.host;
+      if (ur.URL.host.length > 0 && dd_is_buy_host(ur.URL.host)) host = ur.URL.host;
       sf = [ur valueForHTTPHeaderField:@"X-Apple-Store-Front"];
       xtok = [ur valueForHTTPHeaderField:@"X-Token"];
       cookie = [ur valueForHTTPHeaderField:@"Cookie"];
@@ -4696,15 +4913,33 @@ static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
 }
 
 // appstored's own transfer, from the daemon, only takes a moment. Its progress would throw the
-// ring back to zero, so it is not reported.
-static NSMutableSet<NSNumber*>* g_dd_local_sizes = nil;  // guarded by g_dd_mu
+// ring back to zero, so it is not reported. Refcounted per active task so future real transfers
+// of the same size are not permanently muted if authorization is erased.
+static std::unordered_map<long long, int> g_dd_local_size_counts;  // guarded by g_dd_mu
+static char kMutedSizeKey;
 
-static void dd_mute_local_transfer(uint64_t size) {
-  if (!orig_asd_set_install_units || !orig_asd_set_phase) return;  // nothing was shown instead
+static void dd_unmute_local_transfer(id dlTask) {
+  if (!dlTask) return;
+  NSNumber* prev = objc_getAssociatedObject(dlTask, &kMutedSizeKey);
+  if (!prev) return;
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, nil, OBJC_ASSOCIATION_RETAIN);
+  const long long sz = prev.longLongValue;
   pthread_mutex_lock(&g_dd_mu);
-  if (!g_dd_local_sizes) g_dd_local_sizes = [NSMutableSet set];
-  [g_dd_local_sizes addObject:@(static_cast<long long>(size))];
+  auto it = g_dd_local_size_counts.find(sz);
+  if (it != g_dd_local_size_counts.end()) {
+    if (--it->second <= 0) g_dd_local_size_counts.erase(it);
+  }
   pthread_mutex_unlock(&g_dd_mu);
+}
+
+static void dd_mute_local_transfer(id dlTask, uint64_t size) {
+  if (!orig_asd_set_install_units || !orig_asd_set_phase || !dlTask || size == 0) return;
+  dd_unmute_local_transfer(dlTask);
+  const long long sz = static_cast<long long>(size);
+  pthread_mutex_lock(&g_dd_mu);
+  g_dd_local_size_counts[sz]++;
+  pthread_mutex_unlock(&g_dd_mu);
+  objc_setAssociatedObject(dlTask, &kMutedSizeKey, @(sz), OBJC_ASSOCIATION_RETAIN);
 }
 
 typedef void (^AssetProgressBlock)(long started, long long received, long long total);
@@ -4714,7 +4949,8 @@ static void hook_asset_set_progress(id self, SEL _cmd, id block) {
     AssetProgressBlock report = [(AssetProgressBlock)block copy];
     AssetProgressBlock filtered = ^(long started, long long received, long long total) {
       pthread_mutex_lock(&g_dd_mu);
-      bool local = [g_dd_local_sizes containsObject:@(total)];
+      auto it = g_dd_local_size_counts.find(total);
+      bool local = (it != g_dd_local_size_counts.end() && it->second > 0);
       pthread_mutex_unlock(&g_dd_mu);
       if (!local) report(started, received, total);
     };
@@ -4727,7 +4963,9 @@ static void hook_asset_set_progress(id self, SEL _cmd, id block) {
 static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
                                       uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
+                                      bool* outPlaintextVerified, bool* outPassthrough,
+                                      NSString* __autoreleasing* outError) {
+  if (outError) *outError = nil;
   if (!sourceURL.length) return false;
   NSString* assetId = dd_fairplay_take_prefetched(itemId, sourceURL);
   bool prefetched = assetId != nil;
@@ -4758,12 +4996,14 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       logf("FairPlay asset cancelled item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"cancelled";
       return false;
     }
     if (monotonic_ms() >= deadline) {
       logf("FairPlay asset timeout item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"timeout";
       return false;
     }
     int sst = 0;
@@ -4772,6 +5012,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
       if (requeue()) continue;
+      if (outError) *outError = [NSString stringWithFormat:@"status HTTP %d", sst];
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4786,7 +5027,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       const uint64_t size = parse_u64_obj(dict[@"bytes"]);
       if (shown >= 0) {
         dd_show_download_progress(bid, 1.0);
-        dd_mute_local_transfer(size);
+        dd_mute_local_transfer(dlTask, size);
       }
       if (outSize) *outSize = size;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue];
@@ -4799,6 +5040,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
            err.UTF8String ?: "?");
       if (requeue()) continue;
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = err;
       return false;
     }
     const uint64_t total = parse_u64_obj(dict[@"source_total"]);
@@ -4873,9 +5115,21 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
   return YES;
 }
 
+// When a FairPlay authorization is imported, a CDN/network failure in idroid-fairplayd must not
+// silently fall back to installing the still-encrypted App Store IPA (which crashes on launch with
+// errno 80). Authorization mismatches keep the original fallback path.
+static bool dd_is_abortable_fairplay_error(NSString* err) {
+  if (![err isKindOfClass:[NSString class]] || err.length == 0) return false;
+  return [err hasPrefix:@"download:"] ||
+         [err isEqualToString:@"timeout"] ||
+         [err isEqualToString:@"downloaded IPA is empty"] ||
+         [err hasPrefix:@"status HTTP "];
+}
+
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
-static void dd_prepare_app_download(id self) {
+static NSError* dd_prepare_app_download(id self) {
+  NSError* abortError = nil;
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -4965,10 +5219,11 @@ static void dd_prepare_app_download(id self) {
             }
           }
           NSString* localURL = nil;
+          NSString* fpErr = nil;
           uint64_t newSize = 0;
           bool verified = false, passthrough = false;
           if (dd_fairplay_prepare_asset(self, asset.url, sinfsToSend, itemId, bid,
-                                        &localURL, &newSize, &verified, &passthrough)) {
+                                        &localURL, &newSize, &verified, &passthrough, &fpErr)) {
             if (dd_rewrite_package_asset(pkg, pprops, localURL, newSize, asset.uncompressedSize,
                                          nil, 0, asset.sinf, itemId, bid)) {
               fairplayDone = true;
@@ -4978,13 +5233,25 @@ static void dd_prepare_app_download(id self) {
                    static_cast<unsigned long>(sinfsToSend.count),
                    verified ? 1 : 0, passthrough ? 1 : 0);
             }
+          } else if (dd_is_abortable_fairplay_error(fpErr)) {
+            objc_setAssociatedObject(self, &kHomePromiseKey, nil, OBJC_ASSOCIATION_RETAIN);
+            logf("FairPlay asset download failed item=%llu (%s); aborting install instead of installing encrypted IPA",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "?");
+            NSInteger code = [fpErr isEqualToString:@"timeout"]
+                ? NSURLErrorTimedOut : NSURLErrorNetworkConnectionLost;
+            abortError = [NSError errorWithDomain:NSURLErrorDomain
+                                             code:code
+                                         userInfo:@{
+                                           NSLocalizedDescriptionKey: [NSString stringWithFormat:
+                                               @"iAuth FairPlay download failed (%@)", fpErr ?: @"unknown"]
+                                         }];
           } else {
-            logf("FairPlay asset unavailable item=%llu; keeping the original download path",
-                 static_cast<unsigned long long>(itemId));
+            logf("FairPlay asset unavailable item=%llu (%s); keeping the original download path",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "none");
           }
         }
 
-        if (!fairplayDone && dpLen > 0 && haveAsset) {
+        if (!abortError && !fairplayDone && dpLen > 0 && haveAsset) {
           if (dd_rewrite_package_asset(pkg, pprops, asset.url, asset.fileSize, asset.uncompressedSize,
                                        asset.chunkHashes, asset.chunkSize, asset.sinf, itemId, bid)) {
             logf("PlaintextIPA rewrite OK src=%s item=%llu bytes=%llu chunks=%lu sinf=%lu host=%s",
@@ -4999,19 +5266,29 @@ static void dd_prepare_app_download(id self) {
     }
     t_in_app_dl--;
   }
+  return abortError;
 }
 
 // appstored starts and installs every app on one operation queue that runs a single task at a time.
 // Waiting there for idroid-fairplayd would hold up apps that are ready, so the queue gets an extra
 // slot for each waiting download, and the download itself starts in the regular one.
 static void dd_add_waiting_download(NSOperationQueue* queue, NSInteger change) {
+  if (!queue) return;
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-  static NSInteger waiting = 0;
-  static NSInteger regular = 1;
+  struct QueueSlots {
+    NSInteger waiting = 0;
+    NSInteger regular = 1;
+  };
+  static std::unordered_map<uintptr_t, QueueSlots> slotsByQueue;
+  const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void*)queue);
   pthread_mutex_lock(&mu);
-  if (waiting == 0) regular = queue.maxConcurrentOperationCount;
-  waiting += change;
-  queue.maxConcurrentOperationCount = regular + waiting;
+  auto& st = slotsByQueue[key];
+  if (st.waiting == 0 && change > 0) {
+    st.regular = std::max<NSInteger>(1, queue.maxConcurrentOperationCount);
+  }
+  st.waiting = std::max<NSInteger>(0, st.waiting + change);
+  queue.maxConcurrentOperationCount = st.regular + st.waiting;
+  if (st.waiting == 0) slotsByQueue.erase(key);
   pthread_mutex_unlock(&mu);
 }
 
@@ -5020,8 +5297,23 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
   NSOperationQueue* queue = NSOperationQueue.currentQueue;
   if (!g_is_appstored || !self || !handler || !queue || queue == NSOperationQueue.mainQueue ||
       queue.maxConcurrentOperationCount < 1) {
-    dd_prepare_app_download(self);
-    orig_app_dl_main(self, _cmd, handler);
+    NSError* abortError = dd_prepare_app_download(self);
+    if (abortError && handler) {
+      dd_unmute_local_transfer(self);
+      void (^finish)(NSError*) = [handler copy];
+      finish(abortError);
+      return;
+    }
+    if (handler) {
+      void (^finish)(NSError*) = [handler copy];
+      orig_app_dl_main(self, _cmd, ^(NSError* error) {
+        dd_unmute_local_transfer(self);
+        finish(error);
+      });
+    } else {
+      orig_app_dl_main(self, _cmd, handler);
+      dd_unmute_local_transfer(self);
+    }
     return;
   }
   static dispatch_semaphore_t preparing = nil;
@@ -5032,21 +5324,33 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
   dd_add_waiting_download(queue, 1);
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     dispatch_semaphore_wait(preparing, DISPATCH_TIME_FOREVER);
-    dd_prepare_app_download(self);
+    NSError* abortError = dd_prepare_app_download(self);
     dispatch_semaphore_signal(preparing);
 
-    __block bool started = false;
+    auto started = std::make_shared<std::atomic<bool>>(false);
+    auto finished = std::make_shared<std::atomic<bool>>(false);
     void (^download)() = ^{
+      if (started->exchange(true, std::memory_order_acq_rel)) return;
+      if (abortError) {
+        if (!finished->exchange(true, std::memory_order_acq_rel)) {
+          dd_unmute_local_transfer(self);
+          dd_add_waiting_download(queue, -1);
+          finish(abortError);
+        }
+        return;
+      }
       dispatch_semaphore_t done = dispatch_semaphore_create(0);
       orig_app_dl_main(self, _cmd, ^(NSError* error) {
-        dd_add_waiting_download(queue, -1);
-        finish(error);
-        dispatch_semaphore_signal(done);
+        if (!finished->exchange(true, std::memory_order_acq_rel)) {
+          dd_unmute_local_transfer(self);
+          dd_add_waiting_download(queue, -1);
+          finish(error);
+          dispatch_semaphore_signal(done);
+        }
       });
       dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     };
     NSBlockOperation* turn = [NSBlockOperation blockOperationWithBlock:^{
-      started = true;
       download();
     }];
     if ([self isKindOfClass:[NSOperation class]]) {
@@ -5055,7 +5359,7 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
     }
     // Cancelled before its turn: the task still has to finish.
     turn.completionBlock = ^{
-      if (!started) download();
+      download();
     };
     [queue addOperation:turn];
   });
@@ -5388,6 +5692,22 @@ static NSDictionary* fp_extract_mis_info_from_macho(NSString* execPath, NSString
 }
 
 static id (*orig_mi_validate_sig)(id, SEL, NSURL*, NSDictionary*, NSError* __autoreleasing*) = nullptr;
+static BOOL (*orig_mi_validate_itunes_metadata)(id, SEL, NSError* __autoreleasing*) = nullptr;
+// App Store downloads obtained through the iOS-catalog acquisition path can carry an
+// iTunesMetadata option whose bundleVersion reflects a different storefront/version.
+// The metadata is cosmetic; ignore validation failure here so MIInstaller accepts
+// the decrypted IPA.
+static BOOL hook_mi_validate_itunes_metadata(id self, SEL _cmd, NSError* __autoreleasing* errorOut) {
+  NSError* origErr = nil;
+  if (orig_mi_validate_itunes_metadata && orig_mi_validate_itunes_metadata(self, _cmd, &origErr)) {
+    return YES;
+  }
+  logf("installd ignoring iTunesMetadata mismatch domain=%s code=%ld",
+       origErr.domain.UTF8String ?: "none", static_cast<long>(origErr.code));
+  if (errorOut) *errorOut = nil;
+  return YES;
+}
+
 static id hook_mi_validate_sig(id self, SEL _cmd, NSURL* url, NSDictionary* options,
                                NSError* __autoreleasing* errorOut) {
   NSError* origErr = nil;
@@ -5679,48 +5999,11 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
   if (orig_sess_create) orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
 }
 
-// Settings has none of the store hooks, so its Media & Purchases page fails without a trace. Log its
-// store requests without changing them: host, path, status and error codes only.
-static void (*orig_settings_store_request)(id, SEL, id, unsigned long long, id, id, id) = nullptr;
-static void hook_settings_store_request(id self, SEL _cmd, id req, unsigned long long sp,
-                                        id activity, id created, id completed) {
-  NSURL* url = [req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest*)req URL] : nil;
-  NSString* host = [url.host copy];
-  NSString* path = [url.path copy];
-  logf("SettingsStore request host=%s path=%s", host.UTF8String ?: "?", path.UTF8String ?: "/");
-  id done = completed;
-  if (completed) {
-    void (^origDone)(id, id) = (void (^)(id, id))[completed copy];
-    done = ^(id result, id error) {
-      long status = 0;
-      if ([result respondsToSelector:sel_registerName("response")]) {
-        id response = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
-        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-          status = static_cast<long>([(NSHTTPURLResponse*)response statusCode]);
-        }
-      }
-      NSError* err = [error isKindOfClass:[NSError class]] ? (NSError*)error : nil;
-      id errStatus = err.userInfo[@"AMSStatusCode"];
-      if (status == 0 && [errStatus respondsToSelector:@selector(integerValue)]) {
-        status = static_cast<long>([errStatus integerValue]);
-      }
-      NSError* cause = err.userInfo[NSUnderlyingErrorKey];
-      if (![cause isKindOfClass:[NSError class]]) cause = nil;
-      logf("SettingsStore response host=%s path=%s http=%ld err=%s:%ld cause=%s:%ld",
-           host.UTF8String ?: "?", path.UTF8String ?: "/", status,
-           err ? err.domain.UTF8String : "none", static_cast<long>(err.code),
-           cause ? cause.domain.UTF8String : "none", static_cast<long>(cause.code));
-      origDone(result, error);
-    };
-  }
-  if (orig_settings_store_request) orig_settings_store_request(self, _cmd, req, sp, activity, created, done);
-}
-
-// Observe AMSAuthenticateTask result/error in store procs and Settings (zero PII)
+// Observe AMSAuthenticateTask result/error in store procs (zero PII)
 static id (*orig_ams_auth_perform)(id, SEL) = nullptr;
 static id hook_ams_auth_perform(id self, SEL _cmd) {
   id p = orig_ams_auth_perform ? orig_ams_auth_perform(self, _cmd) : nil;
-  if ((g_is_store_proc || g_is_preferences) && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+  if (g_is_store_proc && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
     void (^obs)(id, id) = ^(id res, id err) {
       if ([err isKindOfClass:[NSError class]]) {
         NSError* e = (NSError*)err;
@@ -5869,82 +6152,35 @@ static id hook_acd_moc(id self, SEL _cmd) {
   return ctx;
 }
 
-// The App Store sometimes goes blank and loads its page again, right after a sign-in for a purchase.
-// Record the two things that could make it: the account's own storefront changing (or going missing), as
-// it is before the getters below correct it, and the account store reporting a change.
-static void trace_app_store_storefront(id storefront) {
-  if (!g_is_appstore) return;
-  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-  static NSString* last = nil;
-  static int changes = 0;
-  NSString* now = [storefront isKindOfClass:[NSString class]] ? [(NSString*)storefront copy] : @"none";
-  NSString* before = nil;
-  pthread_mutex_lock(&mu);
-  if (![now isEqualToString:last] && changes < 60) {
-    ++changes;
-    before = last ?: @"unset";
-    last = now;
-  }
-  pthread_mutex_unlock(&mu);
-  if (before) logf("AppStore account storefront %s -> %s", before.UTF8String ?: "?", now.UTF8String ?: "?");
-}
-
-static void trace_app_store_account_changes() {
-  static std::atomic<int> count{0};
-  [NSNotificationCenter.defaultCenter addObserverForName:@"ACAccountStoreDidChangeNotification"
-                                                  object:nil queue:nil
-                                              usingBlock:^(NSNotification* note) {
-    int n = count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 60) logf("AppStore account store changed #%d keys=[%s]", n, join_key_names(note.userInfo).UTF8String ?: "none");
-  }];
-}
-
-// "143480-2,29" names a country, a language and, after the comma, the kind of store: 29 on an iPhone.
-// Sign-ins and purchases go out as the Mac App Store, and Apple answers those with the Mac's 13. The
-// account then changes between the two, and the App Store loads its page again for a "new" storefront,
-// dropping the purchase sheet or the page the user was on. Always answer with the iPhone's.
-static id iphone_storefront(id storefront) {
-  if (![storefront isKindOfClass:[NSString class]]) return storefront;
-  NSString* s = (NSString*)storefront;
-  const NSRange mac = [s rangeOfString:@",13"];
-  if (mac.location == NSNotFound) return storefront;
-  const NSUInteger end = NSMaxRange(mac);
-  if (end < s.length && [NSCharacterSet.decimalDigitCharacterSet characterIsMember:[s characterAtIndex:end]]) {
-    return storefront;
-  }
-  return [s stringByReplacingCharactersInRange:mac withString:@",29"];
-}
-
-// Storefront getters: the iPhone's kind of store, and a fallback only when orig returns nil!
+// Storefront fallback getters (only when orig returns nil!)
 static id (*orig_ams_storefront)(id, SEL) = nullptr;
 static id hook_ams_storefront(id self, SEL _cmd) {
   id was = orig_ams_storefront ? orig_ams_storefront(self, _cmd) : nil;
-  trace_app_store_storefront(was);
-  return iphone_storefront(was) ?: g_storefront;
+  return was ?: g_storefront;
 }
 
 static id (*orig_ams_storefront_media)(id, SEL, id) = nullptr;
 static id hook_ams_storefront_media(id self, SEL _cmd, id mediaType) {
   id was = orig_ams_storefront_media ? orig_ams_storefront_media(self, _cmd, mediaType) : nil;
-  return iphone_storefront(was) ?: g_storefront;
+  return was ?: g_storefront;
 }
 
 static id (*orig_cached_storefront)(id, SEL) = nullptr;
 static id hook_cached_storefront(id self, SEL _cmd) {
   id was = orig_cached_storefront ? orig_cached_storefront(self, _cmd) : nil;
-  return iphone_storefront(was) ?: g_storefront;
+  return was ?: g_storefront;
 }
 
 static id (*orig_bag_storefront_fixed)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_fixed ? orig_bag_storefront_fixed(self, _cmd, mediaType) : nil;
-  return iphone_storefront(was) ?: g_storefront;
+  return was ?: g_storefront;
 }
 
 static id (*orig_bag_storefront_active)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_active(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_active ? orig_bag_storefront_active(self, _cmd, mediaType) : nil;
-  return iphone_storefront(was) ?: g_storefront;
+  return was ?: g_storefront;
 }
 
 // Local iTunes account & cookie deadlock guards
@@ -6771,11 +7007,10 @@ void install_all_hooks() {
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
       added += hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false, (IMP)hook_aida_signin_svc, (IMP*)&orig_aida_signin_svc);
-      if (hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_settings_store_request, (IMP*)&orig_settings_store_request)) {
-        ++added;
-        logf("SettingsStore logging attached");
-      }
-      added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);
+    }
+    // Only once: other tweaks hook this method too, and hooking it again on top of theirs would loop.
+    if (!orig_present_vc && (g_is_preferences || strcmp(g_proc, "Setup") == 0 || strcmp(g_proc, "PurpleBuddy") == 0)) {
+      added += hook_method("UIViewController", "presentViewController:animated:completion:", false, (IMP)hook_present_vc, (IMP*)&orig_present_vc);
     }
     if (g_wants_icloud_align) {
       added += hook_method("AARequest", "urlRequest", false, (IMP)hook_aa_base_req_url_req, (IMP*)&orig_aa_base_req_url_req);
@@ -6929,6 +7164,15 @@ void install_all_hooks() {
   if (g_is_installd) {
     added += hook_method("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",
                          true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);
+    bool itunes_meta_hooked = hook_method("MIInstallableBundle", "_validateITunesMetadataOptionWithError:",
+                                          false, (IMP)hook_mi_validate_itunes_metadata,
+                                          (IMP*)&orig_mi_validate_itunes_metadata);
+    if (!itunes_meta_hooked) {
+      itunes_meta_hooked = hook_method("MIInstaller", "_validateITunesMetadataOptionWithError:",
+                                       false, (IMP)hook_mi_validate_itunes_metadata,
+                                       (IMP*)&orig_mi_validate_itunes_metadata);
+    }
+    added += itunes_meta_hooked ? 1 : 0;
   }
 
   pthread_mutex_unlock(&g_hook_mu);
@@ -6988,6 +7232,10 @@ bool name_in(const char* name, const char* const* list, size_t count) {
 
 }  // namespace
 
+extern "C" void auth_compat_log_cstr(const char* msg) {
+  if (msg) logf("%s", msg);
+}
+
 __attribute__((constructor))
 static void auth_compat_init(void) {
   const char* p = getprogname();
@@ -6997,6 +7245,7 @@ static void auth_compat_init(void) {
       "akd", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
@@ -7016,10 +7265,13 @@ static void auth_compat_init(void) {
   g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
   g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 
-  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore;
+  g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
+                      strcmp(g_proc, "AuthKitUIService") == 0 ||
+                      strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
+                      strcmp(g_proc, "AuthorizationPromptService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
-  g_wants_icloud_align = g_wants_aa_hooks;
+  g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
   if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;
@@ -7038,7 +7290,6 @@ static void auth_compat_init(void) {
   }
 
   install_all_hooks();
-  if (g_is_appstore) trace_app_store_account_changes();
   if (!g_is_mad) {
     hook_method("NSBundle", "load", false, (IMP)hook_bundle_load, (IMP*)&orig_bundle_load);
     hook_method("NSBundle", "loadAndReturnError:", false, (IMP)hook_bundle_load_err, (IMP*)&orig_bundle_load_err);

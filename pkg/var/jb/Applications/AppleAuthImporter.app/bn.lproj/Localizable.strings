@@ -74,3 +74,5 @@
 "OK" = "ঠিক আছে";
 "Sign In with iAuth" = "iAuth দিয়ে সাইন ইন করুন";
 "Open the iAuth app, sign in under “iPhone-only apps”, then download this app again." = "iAuth অ্যাপ খুলুন, “শুধু iPhone-এর অ্যাপ”-এর নিচে সাইন ইন করুন, তারপর এই অ্যাপটি আবার ডাউনলোড করুন।";
+"iCloud Refused This Device" = "iCloud এই ডিভাইসটি প্রত্যাখ্যান করেছে";
+"This often happens when an Apple Account has never used iCloud. In a browser, sign in at icloud.com (icloud.com.cn for accounts from mainland China) and accept the iCloud terms, then sign in here again." = "Apple অ্যাকাউন্টে আগে কখনও iCloud ব্যবহার না করা হলে প্রায়ই এমন হয়। ব্রাউজারে icloud.com-এ (চীনের মূল ভূখণ্ডের অ্যাকাউন্টের জন্য icloud.com.cn) সাইন ইন করে iCloud-এর শর্তাবলী মেনে নিন, তারপর এখানে আবার সাইন ইন করুন।";
