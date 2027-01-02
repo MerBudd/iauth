@@ -6179,35 +6179,82 @@ static id hook_acd_moc(id self, SEL _cmd) {
   return ctx;
 }
 
-// Storefront fallback getters (only when orig returns nil!)
+// The App Store sometimes goes blank and loads its page again, right after a sign-in for a purchase.
+// Record the two things that could make it: the account's own storefront changing (or going missing), as
+// it is before the getters below correct it, and the account store reporting a change.
+static void trace_app_store_storefront(id storefront) {
+  if (!g_is_appstore) return;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static NSString* last = nil;
+  static int changes = 0;
+  NSString* now = [storefront isKindOfClass:[NSString class]] ? [(NSString*)storefront copy] : @"none";
+  NSString* before = nil;
+  pthread_mutex_lock(&mu);
+  if (![now isEqualToString:last] && changes < 60) {
+    ++changes;
+    before = last ?: @"unset";
+    last = now;
+  }
+  pthread_mutex_unlock(&mu);
+  if (before) logf("AppStore account storefront %s -> %s", before.UTF8String ?: "?", now.UTF8String ?: "?");
+}
+
+static void trace_app_store_account_changes() {
+  static std::atomic<int> count{0};
+  [NSNotificationCenter.defaultCenter addObserverForName:@"ACAccountStoreDidChangeNotification"
+                                                  object:nil queue:nil
+                                              usingBlock:^(NSNotification* note) {
+    int n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 60) logf("AppStore account store changed #%d keys=[%s]", n, join_key_names(note.userInfo).UTF8String ?: "none");
+  }];
+}
+
+// "143441-1,29" names a country, a language and, after the comma, the kind of store: 29 on an iPhone.
+// Sign-ins and purchases go out as the Mac App Store, and Apple answers those with the Mac's 13. The
+// account then changes between the two, and the App Store loads its page again for a "new" storefront,
+// dropping the purchase sheet or the page the user was on. Always answer with the iPhone's.
+static id iphone_storefront(id storefront) {
+  if (![storefront isKindOfClass:[NSString class]]) return storefront;
+  NSString* s = (NSString*)storefront;
+  const NSRange mac = [s rangeOfString:@",13"];
+  if (mac.location == NSNotFound) return storefront;
+  const NSUInteger end = NSMaxRange(mac);
+  if (end < s.length && [NSCharacterSet.decimalDigitCharacterSet characterIsMember:[s characterAtIndex:end]]) {
+    return storefront;
+  }
+  return [s stringByReplacingCharactersInRange:mac withString:@",29"];
+}
+
+// Storefront getters: the iPhone's kind of store, and a fallback only when orig returns nil!
 static id (*orig_ams_storefront)(id, SEL) = nullptr;
 static id hook_ams_storefront(id self, SEL _cmd) {
   id was = orig_ams_storefront ? orig_ams_storefront(self, _cmd) : nil;
-  return was ?: g_storefront;
+  trace_app_store_storefront(was);
+  return iphone_storefront(was) ?: g_storefront;
 }
 
 static id (*orig_ams_storefront_media)(id, SEL, id) = nullptr;
 static id hook_ams_storefront_media(id self, SEL _cmd, id mediaType) {
   id was = orig_ams_storefront_media ? orig_ams_storefront_media(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return iphone_storefront(was) ?: g_storefront;
 }
 
 static id (*orig_cached_storefront)(id, SEL) = nullptr;
 static id hook_cached_storefront(id self, SEL _cmd) {
   id was = orig_cached_storefront ? orig_cached_storefront(self, _cmd) : nil;
-  return was ?: g_storefront;
+  return iphone_storefront(was) ?: g_storefront;
 }
 
 static id (*orig_bag_storefront_fixed)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_fixed ? orig_bag_storefront_fixed(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return iphone_storefront(was) ?: g_storefront;
 }
 
 static id (*orig_bag_storefront_active)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_active(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_active ? orig_bag_storefront_active(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return iphone_storefront(was) ?: g_storefront;
 }
 
 // Local iTunes account & cookie deadlock guards
@@ -7317,6 +7364,7 @@ static void auth_compat_init(void) {
   }
 
   install_all_hooks();
+  if (g_is_appstore) trace_app_store_account_changes();
   if (!g_is_mad) {
     hook_method("NSBundle", "load", false, (IMP)hook_bundle_load, (IMP*)&orig_bundle_load);
     hook_method("NSBundle", "loadAndReturnError:", false, (IMP)hook_bundle_load_err, (IMP*)&orig_bundle_load_err);
