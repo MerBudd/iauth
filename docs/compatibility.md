@@ -17,7 +17,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
     - Reports Find My off (`AAUIDeviceLocatorService`).
     - Uses the fast legacy sign-out path (`AAFeatureFlags.isBetterSignOutEnabled = NO`, `AAUIFeatureFlags.isSignOutRedesignEnabled = NO`, `AAUISignOutController._dataclassOptions = @{}`).
     - Overrides `FindMyDeviceAccountNotificationPlugin`'s `ACErrorDeniedByPlugin (17)` veto on `AppleAccount` deletion in `accountsd` (`ACDAccountNotifier.canRemoveAccount:inStore:error:`).
-    - Skips `BRAccountNotificationPlugin` in `accountsd` (iDroid PR #4767 resolved `bird`'s `currentPersona` mismatch, but `bird` still aborts in `fileproviderd`/`libfssync` on `cannotSetACL`).
+    - Skips `BRAccountNotificationPlugin` in `accountsd` (iDroid PR #4767 resolved `bird`'s `currentPersona` mismatch, but `bird` still aborted in `fileproviderd`/`libfssync` on `cannotSetACL`. iDroid `0.14.1` keeps these ACLs, but iCloud Drive still doesn't work).
   - **Sign-In latency & background storms**: Eliminates the 180-second APNs registration stall during Settings Sign-In (`IDSSignInController` `waitUntilRegistered = NO`, `signInTimeout <= 5s`) (`fmflocatord` is disabled upstream by iDroid PR #4768).
   - **Background renewals**: `accountsd` renews an Apple Account for background processes at most every 10 minutes, child accounts included, never with `ShouldForce` and always with `ShouldAvoidUI`, and waits 10 minutes after a failure. While `idroid-anisetted` can't be reached, a background renewal is answered as failed with a connection error rather than rejected, as iOS would ask for the password after a rejection. Settings and Setup are not limited, and those of the Find My daemons are refused. `/setup/prefpane/loginDelegates`, where a renewal gets its service tokens, is aligned and signed like the other iCloud token exchanges.
   - **Sign in with Apple in other apps**: Its interface processes (`AuthKitUIService`, `AuthenticationServicesUI`, `AuthorizationPromptService`) get the same hooks as `akd` and Settings, and `cloudd` sends the aligned identity to iCloud. Confirmed with Goodnotes.
@@ -105,7 +105,7 @@ This document explains the technical mechanisms `dev.idroid.ext.appleauth` uses 
   import: it uses an in-process local file browser (scanning and browsing **On My iPhone**, `iAuth`
   `Documents`, `iDroidShare`, Downloads, and `<jbroot>/tmp`, plus manual path entry and "Open in iAuth" from
   Files) rather than `UIDocumentPickerViewController` (whose remote `DocumentManager.Service` stalls on a
-  blank full-screen canvas while `fileproviderd`/`bird` retries unsupported FPFS ACLs after iCloud sign-in),
+  blank full-screen canvas while `fileproviderd`/`bird` retries FPFS ACLs, which iDroid doesn't support before `0.14.1`),
   POSTs the bytes to `idroid-fairplayd`, shows the current state, and erases it. It runs as a regular UIKit
   app without root; the daemon still owns the private files.
 
@@ -129,7 +129,7 @@ Verified end-to-end on Xiaomi 17 (`iOS 27.2.1` / `24B156`, `iDroid main` `edd386
 | Free app bundles | **Working (Configurator)** | Since `v0.8.0`. Apps of the bundle that can't be had are left out. |
 | Sign in with Apple in other apps | **Working in some apps** | Since `v0.8.0`. Confirmed with Goodnotes on iPadOS 27.2.1. |
 | Apple Music | **Not working** | Keeps loading. |
-| iMessage, FaceTime, push notifications | **Not working** | Apps get no device token from `apsd` ([#37](https://github.com/tiann/iauth/issues/37), [#44](https://github.com/tiann/iauth/issues/44)). |
+| iMessage, FaceTime, push notifications | **Not working** | Apple's push service wants a certificate that only devices activated by Apple have, so `apsd` can't register ([#37](https://github.com/tiann/iauth/issues/37), [#44](https://github.com/tiann/iauth/issues/44)). |
 | Game Center | **Not working** | The sign-in is refused ([#57](https://github.com/tiann/iauth/issues/57)). |
-| iCloud Drive | **Not working** | iDroid does not support the file ACLs that `bird` and `fileproviderd` set ([#58](https://github.com/tiann/iauth/issues/58)). |
+| iCloud Drive | **Not working** | Files shows "Content Unavailable". iDroid `0.14.1` added the file ACLs it needs and `0.15.0` stops its service from restarting over and over, but it doesn't sync ([#58](https://github.com/tiann/iauth/issues/58)). |
 | iCloud Photos and Notes sync | **Not working** | CloudKit answers the first request with 401 ([#72](https://github.com/tiann/iauth/issues/72)). |

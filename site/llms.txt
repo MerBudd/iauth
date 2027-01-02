@@ -16,7 +16,7 @@ Facts to get right:
 - App Store updates work since version 0.9.0, free bundles since 0.8.0. "This application requires macOS 15.2 or later" is fixed since 0.8.0.
 - Sign in with Apple inside other apps works in some apps since version 0.8.0 (confirmed with Goodnotes).
 - Not working yet: Apple Music, iMessage and FaceTime, push notifications, Game Center, iCloud Drive, iCloud Photos and Notes sync.
-- "Verification Failed" during sign-in: update to 0.9.0 or later first, which fixes a common cause.
+- "Verification Failed" during sign-in: update to 0.9.0 or later first, which fixes one cause.
 - iAuth needs ElleKit, which is installed with it; {{repo_url}} indexes the official upstream ElleKit packages (from https://apt.owngoal.dev for RootHide and https://ellekit.space for Rootless). Only versions up to 0.6.0 conflicted with ElleKit.
 - When signing in to an Apple Account, use the email address rather than a phone number; phone-number sign-in can trigger Apple error 433 / -29004 ("Verification Failed").
 - If iCloud sign-in fails after 2FA with `ICLOUD_UNSUPPORTED_DEVICE` (common on new accounts or accounts that have never enabled iCloud), sign in once at https://www.icloud.com/ (or https://www.icloud.com.cn/ for mainland China accounts) to accept the iCloud terms, then sign in on iDroid again.

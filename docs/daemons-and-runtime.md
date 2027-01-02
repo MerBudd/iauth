@@ -61,7 +61,7 @@ in-process local file browser (auto-detecting `.fpauth`/`IPATFPA1`/16-byte files
 and "Open in iAuth" support via `scene:openURLContexts:`) and POSTs its bytes, shows the status, and erases
 with the same API. Its *iPhone-only apps* section uses `/v1/configurator/status` and `/v1/configurator/auth` of `idroid-anisetted`. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process
 `DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries
-unsupported FPFS ACLs on iDroid.
+FPFS ACLs, which iDroid doesn't support before `0.14.1`.
 Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
 Its texts are in `<language>.lproj/Localizable.strings` with the English text as the key, in the languages
 iDroid is translated into; `tests/test_app_localizations.py` checks that none is missing. `AuthCompat` reads
