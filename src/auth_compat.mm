@@ -1982,6 +1982,27 @@ static id add_delegates_dsid(id httpResponse, id data) {
   return out.length > 0 ? out : data;
 }
 
+// Names like ICLOUD_UNSUPPORTED_DEVICE in the text of a refusal. Only these are logged: the rest of
+// the text may name the account.
+static NSString* refusal_codes(NSDictionary* body) {
+  static NSRegularExpression* re = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"(?<![\\w.@+-])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![\\w@+-]|\\.\\w)"
+                                                   options:0 error:nil];
+  });
+  NSMutableOrderedSet<NSString*>* codes = [NSMutableOrderedSet orderedSet];
+  for (id key in body) {
+    id value = body[key];
+    if (![value isKindOfClass:[NSString class]]) continue;
+    NSString* text = (NSString*)value;
+    for (NSTextCheckingResult* m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+      if (m.range.length <= 64 && codes.count < 4) [codes addObject:[text substringWithRange:m.range]];
+    }
+  }
+  return codes.count > 0 ? [codes.array componentsJoinedByString:@","] : @"none";
+}
+
 typedef id (*aa_resp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 static aa_resp_init_fn_t orig_aa_resp_init_media = nullptr;
@@ -2009,18 +2030,23 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* codes = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        bkeys = join_key_names((NSDictionary*)pl);
+        // iCloud also refuses inside an HTTP 200, with a status of its own.
+        if (httpSt >= 400 || (plistSt != 0 && plistSt != -9999)) codes = refusal_codes((NSDictionary*)pl);
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s codes=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
-         mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
+         mmeErr.UTF8String ?: "none", codes.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
   }
   return ret;
@@ -6026,11 +6052,48 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
   if (orig_sess_create) orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
 }
 
-// Observe AMSAuthenticateTask result/error in store procs (zero PII)
+// Settings has none of the store hooks, so its Media & Purchases page fails without a trace. Log its
+// store requests without changing them: host, path, status and error codes only.
+static void (*orig_settings_store_request)(id, SEL, id, unsigned long long, id, id, id) = nullptr;
+static void hook_settings_store_request(id self, SEL _cmd, id req, unsigned long long sp,
+                                        id activity, id created, id completed) {
+  NSURL* url = [req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest*)req URL] : nil;
+  NSString* host = [url.host copy];
+  NSString* path = [url.path copy];
+  logf("SettingsStore request host=%s path=%s", host.UTF8String ?: "?", path.UTF8String ?: "/");
+  id done = completed;
+  if (completed) {
+    void (^origDone)(id, id) = (void (^)(id, id))[completed copy];
+    done = ^(id result, id error) {
+      long status = 0;
+      if ([result respondsToSelector:sel_registerName("response")]) {
+        id response = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+          status = static_cast<long>([(NSHTTPURLResponse*)response statusCode]);
+        }
+      }
+      NSError* err = [error isKindOfClass:[NSError class]] ? (NSError*)error : nil;
+      id errStatus = err.userInfo[@"AMSStatusCode"];
+      if (status == 0 && [errStatus respondsToSelector:@selector(integerValue)]) {
+        status = static_cast<long>([errStatus integerValue]);
+      }
+      NSError* cause = err.userInfo[NSUnderlyingErrorKey];
+      if (![cause isKindOfClass:[NSError class]]) cause = nil;
+      logf("SettingsStore response host=%s path=%s http=%ld err=%s:%ld cause=%s:%ld",
+           host.UTF8String ?: "?", path.UTF8String ?: "/", status,
+           err ? err.domain.UTF8String : "none", static_cast<long>(err.code),
+           cause ? cause.domain.UTF8String : "none", static_cast<long>(cause.code));
+      origDone(result, error);
+    };
+  }
+  if (orig_settings_store_request) orig_settings_store_request(self, _cmd, req, sp, activity, created, done);
+}
+
+// Observe AMSAuthenticateTask result/error in store procs and Settings (zero PII)
 static id (*orig_ams_auth_perform)(id, SEL) = nullptr;
 static id hook_ams_auth_perform(id self, SEL _cmd) {
   id p = orig_ams_auth_perform ? orig_ams_auth_perform(self, _cmd) : nil;
-  if (g_is_store_proc && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+  if ((g_is_store_proc || g_is_preferences) && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
     void (^obs)(id, id) = ^(id res, id err) {
       if ([err isKindOfClass:[NSError class]]) {
         NSError* e = (NSError*)err;
@@ -7081,6 +7144,11 @@ void install_all_hooks() {
       added += hook_method("IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, (IMP)hook_ids_signin_cred, (IMP*)&orig_ids_signin_cred);
       added += hook_method("IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", false, (IMP)hook_ids_signin_user, (IMP*)&orig_ids_signin_user);
       added += hook_method("AIDAServiceOwnersManager", "signInService:withContext:completion:", false, (IMP)hook_aida_signin_svc, (IMP*)&orig_aida_signin_svc);
+      if (hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_settings_store_request, (IMP*)&orig_settings_store_request)) {
+        ++added;
+        logf("SettingsStore logging attached");
+      }
+      added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);
     }
     // Only once: other tweaks hook this method too, and hooking it again on top of theirs would loop.
     if (!orig_present_vc && (g_is_preferences || strcmp(g_proc, "Setup") == 0 || strcmp(g_proc, "PurpleBuddy") == 0)) {
