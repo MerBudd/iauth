@@ -54,6 +54,7 @@
 @protocol IDroidInstallCoordinator
 - (BOOL)hasAppAssetPromise;
 - (BOOL)setAppAssetPromise:(id)promise error:(NSError* __autoreleasing*)error;
+- (id)appAssetPromiseWithError:(NSError* __autoreleasing*)error;
 @end
 @protocol IDroidZipPromise
 - (instancetype)initWithName:(NSString*)name
@@ -62,6 +63,7 @@
                  archiveSize:(unsigned long long)archiveSize
              diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
 - (void)setPercentComplete:(double)fraction;
+- (NSString*)name;
 @end
 
 @implementation IDroidNoRedirectDelegate
@@ -4841,9 +4843,15 @@ static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {
 
 static void (*orig_asd_set_phase)(id, SEL, long long) = nullptr;
 static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {
-  constexpr long long kDownloading = 2, kInstalling = 4;
+  constexpr long long kDownloading = 2, kInstalling = 4, kPaused = 7;
   if (phase == kInstalling && objc_getAssociatedObject(self, &kProgressMarkedKey)) {
     objc_setAssociatedObject(self, &kProgressMarkedKey, nil, OBJC_ASSOCIATION_RETAIN);
+    // On a pause appstored sets this first and stops the task later. What the task still reports in
+    // between must not turn the app back into one that downloads. Resuming sets the phase itself.
+    if ([self respondsToSelector:@selector(phase)] &&
+        ((long long (*)(id, SEL))objc_msgSend)(self, sel_registerName("phase")) == kPaused) {
+      return;
+    }
     phase = kDownloading;
   }
   if (orig_asd_set_phase) orig_asd_set_phase(self, _cmd, phase);
@@ -4882,6 +4890,8 @@ static void dd_show_download_progress(NSString* bid, double fraction) {
 // would start an install. appstored uses an empty promise of this kind itself ("fake-promise").
 static char kHomePromiseKey;
 
+static NSString* const kHomePromiseName = @"iAuth download";
+
 static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
   constexpr unsigned long long kClientAppStore = 1;  // IXClientAppStore
   id coordinator = dlTask ? get_ivar_obj(dlTask, "_coordinator") : nil;
@@ -4893,9 +4903,20 @@ static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
     logf("home screen progress unavailable");
     return nil;
   }
-  // One from an earlier attempt may hold data already: leave it alone.
-  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) return nil;
-  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
+  if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) {
+    // After a pause the stand-in is still there: go on with it, or the icon would stay where it was.
+    // One of appstored's own may hold data already: leave it alone.
+    id current = [coordinator respondsToSelector:@selector(appAssetPromiseWithError:)]
+        ? [(id<IDroidInstallCoordinator>)coordinator appAssetPromiseWithError:nil] : nil;
+    const bool ours = [current respondsToSelector:@selector(setPercentComplete:)] &&
+        [current respondsToSelector:@selector(name)] &&
+        [[(id<IDroidZipPromise>)current name] isEqual:kHomePromiseName];
+    logf("home screen progress %s", ours ? "goes on after a pause" : "left to appstored");
+    if (!ours) return nil;
+    objc_setAssociatedObject(dlTask, &kHomePromiseKey, current, OBJC_ASSOCIATION_RETAIN);
+    return current;
+  }
+  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:kHomePromiseName
                                                                           client:kClientAppStore
                                                              streamingZipOptions:@{}
                                                                      archiveSize:total
