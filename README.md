@@ -11,9 +11,10 @@
 - **Apple Account & iCloud Sign-In (with 2FA)**: Sign in to your Apple Account in **Settings** directly on the device, including two-factor authentication and standalone on-device iCloud qualification.
 - **Clean Sign-Out**: Sign out from **Settings → Apple Account** cleanly without hanging on unavailable hardware services.
 - **App Store Browsing & Search**: Browse the App Store, search apps, view app icons, ratings, and account entitlements.
-- **App Purchase, Download & Installation**: Acquire and install free or purchased universal `.ipa` apps directly from the App Store, including an automatic Apple Configurator fallback for iOS-only apps opted out of Apple Silicon Mac.
+- **App Purchase, Download, Update & Installation**: Get, install and update free or purchased apps and free bundles directly in the App Store, with progress shown there and on the Home Screen, and with up to three apps prepared at once. iOS-only apps opted out of Apple Silicon Mac fall back to Apple Configurator automatically.
+- **Sign in with Apple**: Works inside some other apps (confirmed with Goodnotes).
 - **Encrypted App Store Apps (opt-in)**: After importing your own FairPlay authorization (`.fpauth` from an Apple Silicon Mac, or a 16-byte iPhone credential), `idroid-fairplayd` decrypts App Store IPAs offline and hands the decrypted IPA to the normal install path. Without an authorization, encrypted apps still install but cannot launch.
-- **iAuth app**: A home-screen app with a built-in local file browser (auto-detects `.fpauth` and 16-byte credentials under **On My iPhone**, **iAuth Documents**, **iDroidShare**, **Downloads**, and the bootstrap's `/tmp`, plus manual path input and "Open in iAuth" from Files), status view, and erase button. No command line or root needed.
+- **iAuth app**: A home-screen app with a built-in local file browser (auto-detects `.fpauth` and 16-byte credentials under **On My iPhone**, **iAuth Documents**, **iDroidShare**, **Downloads**, and the bootstrap's `/tmp`, plus manual path input and "Open in iAuth" from Files), status view, and erase button. It also signs in, with a two-factor code, for iPhone-only apps, and is translated into the languages iDroid has. No command line or root needed.
 - **Standalone & Privacy-Minded**:
   - Works completely on device after initial setup—no Mac relay needed.
   - Bundles **zero** Apple binaries (required macOS `AppleAccount` components are fetched on demand directly from Apple's official CDN and SHA-256 verified on device).
@@ -22,7 +23,8 @@
 ### Known Limitations
 
 - **Launching encrypted App Store apps (`cryptid=1`)**: Requires an authorization for the **same Apple Account** that downloaded the app. Import a `.fpauth` exported from an Apple Silicon Mac or a 16-byte credential from a jailbroken iPhone (see [Enable encrypted App Store apps](#3-enable-encrypted-app-store-apps-optional)); iDroid cannot generate these by itself. Without one, encrypted apps install but cannot be launched. Unencrypted IPAs (`cryptid=0`) launch normally.
-- **iOS-Only Apps Opted Out of Apple Silicon Mac**: When Apple's Mac App Store endpoint rejects an iOS-only app (such as WeChat or Tiimo) with *"App Not Compatible"*, `AuthCompat.dylib` automatically falls back to `idroid-anisetted`'s Apple Configurator channel (`Configurator/2.21`). The Configurator session is bootstrapped automatically when signing in to the App Store (or via `POST http://127.0.0.1:6969/v1/configurator/auth` if Apple requires a 6-digit 2FA code).
+- **iOS-Only Apps Opted Out of Apple Silicon Mac**: When Apple's Mac App Store endpoint rejects an iOS-only app (such as WeChat or Tiimo) with *"App Not Compatible"*, `AuthCompat.dylib` automatically falls back to `idroid-anisetted`'s Apple Configurator channel (`Configurator/2.21`). That channel has its own session, which starts when you enter your password in the App Store and which Apple ends after a while. When the App Store shows **Sign In with iAuth**, open the **iAuth** app, tap **Sign In to Download…** under **iPhone-only apps**, and download the app again.
+- **Not Working Yet**: Apple Music, iMessage and FaceTime, push notifications, Game Center ([#57](https://github.com/tiann/iauth/issues/57)), iCloud Drive ([#58](https://github.com/tiann/iauth/issues/58)), and iCloud Photos and Notes sync ([#72](https://github.com/tiann/iauth/issues/72)).
 
 ---
 
@@ -89,6 +91,7 @@ The built packages are output to `out/dev.idroid.ext.appleauth_<version>_iphoneo
 1. Open the **App Store** (either while signed in or after signing in through App Store account settings).
 2. Browse, search, and tap **Get** / **Install** on supported apps.
 3. Enter your Apple Account password when prompted to authorize the download.
+4. If the App Store shows **Sign In with iAuth** for an iPhone-only app or an update, sign in in the **iAuth** app under **iPhone-only apps**, then download the app again.
 
 ### 3. Enable Encrypted App Store Apps (Optional)
 
@@ -98,14 +101,14 @@ App Store IPAs are FairPlay-encrypted (`cryptid=1`) even when Apple delivers the
    - **Apple Silicon Mac**: Install at least one iPhone/iPad app from the Mac App Store, then export `authorization.fpauth` with [`WindySha/iOSStore`](https://github.com/WindySha/iOSStore)'s `ipadownload-fpauth` tool or `ipatool-rs fairplay-export-auth`. This is the portable `IPATFPA1` `.fpauth` format (the Mac's hardware binding + `SC Info.sidb`).
    - **Jailbroken iPhone**: Use `ipadecrypt` to export a 16-byte credential (or copy an existing `~/.ipadecrypt/credentials/*.bin`); the file is exactly 16 bytes.
 2. Transfer the file into iDroid—for example into **Files → On My iPhone** (via iDroid's Android↔iOS file bridge or Safari Downloads), **Files → On My iPhone → iAuth** (`iAuth`'s `Documents` folder), `/var/mobile/Media/iDroidShare`, or the bootstrap's `/tmp`.
-3. Open the **iAuth** app on the Home Screen and tap **选择授权文件…**:
-   - The built-in local file browser automatically scans and lists `.fpauth` (`IPATFPA1`) and 16-byte credential files under **已发现的授权文件** for one-tap import.
-   - You can also browse local directories (**我的 iPhone** / **iAuth 文稿** / **iDroid 共享目录** / **下载** / **越狱环境临时目录**), use **手动输入文件路径…**, or tap a `.fpauth` file directly in **Files** and open it in **iAuth**.
-   - Confirm the status card shows **授权已导入**. Use **清除授权** to remove the imported authorization at any time.
+3. Open the **iAuth** app on the Home Screen and tap **Choose Authorization File**:
+   - The built-in local file browser automatically scans and lists `.fpauth` (`IPATFPA1`) and 16-byte credential files under **Authorization Files Found** for one-tap import.
+   - You can also browse local directories under **Browse Folders** (**On My iPhone** / **iAuth Documents** / **iDroid Shared Folder** / **Downloads** / **Temporary Files**), use **Enter File Path**, or tap a `.fpauth` file directly in **Files** and open it in **iAuth**.
+   - Confirm the status card shows **Authorization imported**. Use **Erase Authorization** to remove the imported authorization at any time.
    - CLI fallback (inside a guest shell): `idroid-fairplayd import /path/to/authorization.fpauth --replace`, then confirm `idroid-fairplayd status` reports `available=yes`.
 4. Download or reinstall the app from the **App Store**. `AuthCompat.dylib` asks `idroid-fairplayd` to download the CDN IPA, inject store `SC_Info/*.sinf` when absent, and decrypt encrypted Mach-O pages offline, then points `appstored` at the decrypted local IPA while `AuthCompat.dylib` in `installd` verifies only those freshly decrypted executable SHA-256 digests (preserving original Apple entitlements). Any encrypted app installed before importing an authorization must be reinstalled.
 
-Both files are account-level secrets. Do not share them. Use **清除授权** in the app (or `idroid-fairplayd erase`) when finished. The package contains neither. Decryption happens entirely offline: no Mac or iPhone is needed after the one-time export. See [docs/compatibility.md](docs/compatibility.md#5-offline-fairplay-decryption-opt-in-user-imported-authorization) for the mechanism and limits.
+Both files are account-level secrets. Do not share them. Use **Erase Authorization** in the app (or `idroid-fairplayd erase`) when finished. The package contains neither. Decryption happens entirely offline: no Mac or iPhone is needed after the one-time export. See [docs/compatibility.md](docs/compatibility.md#5-offline-fairplay-decryption-opt-in-user-imported-authorization) for the mechanism and limits.
 
 ### 4. Sign Out
 
@@ -127,6 +130,7 @@ The paths below are inside the bootstrap. On **RootHide** a terminal in the iOS 
   - `/tmp/fairplayd.log` — Offline FairPlay decryption daemon
   - `/tmp/auth-compat.log` — Compatibility layer trace log
 - **Run built-in self-test**: Create `/tmp/.run-auth-selftest` before booting iDroid; after startup, inspect `/tmp/auth-selftest.log`.
+- **"Verification Failed" when signing in**: Update to `0.9.0` or later first. With earlier versions, Apple often refused the new device identity.
 - **`ICLOUD_UNSUPPORTED_DEVICE` after 2FA**: Sign in once on the web at [icloud.com](https://www.icloud.com/) (or [icloud.com.cn](https://www.icloud.com.cn/) for mainland China accounts) and accept the iCloud terms—signing in only at `account.apple.com` is not enough. Accounts already used on a real Apple device also succeed more reliably; if it persists, reset local auth state below or see [issue #1](https://github.com/tiann/iauth/issues/1).
 - **Reset local auth state**: Remove files under `/var/db/idroid-auth/` and restart iDroid to reprovision a fresh device identity.
 - **Uninstall**: Remove `dev.idroid.ext.appleauth` via **Irisin** or `dpkg -r dev.idroid.ext.appleauth`, then restart iDroid.

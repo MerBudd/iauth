@@ -3,15 +3,16 @@ description: 用 iAuth 在 iDroid 上从 App Store 下载 App，了解有些 App
 heading: 在 iDroid 上从 App Store 下载 App
 nav: App Store
 lede: 搜索，点“获取”，输入密码。安装马上就能用；但大多数 App 要打开，还需要导入一次自己账户的授权。
-updated: 2026-12-27
+updated: 2027-01-02
 ---
 <h2 id="download">下载 App</h2>
 <ol class="steps">
 <li>在 iDroid 主屏幕上打开 <b>App Store</b>。</li>
 <li>找到 App，点<b>获取</b>；以前下载过的点云朵按钮。</li>
 <li>按提示输入 Apple 账户密码。即使已经在“设置”里登录，商店也可能再问一次。</li>
-<li>等待下载完成，App 会出现在主屏幕上。</li>
+<li>等待下载完成。App Store 和主屏幕上的图标都会显示进度。</li>
 </ol>
+<p>在免费套装上点“获取”，会安装其中的 App。从 0.9.0 版起，也可以在 App Store 中更新 App。</p>
 
 <section data-faq>
 <h2 id="does-not-open">App 装上了，为什么打不开？</h2>
@@ -20,20 +21,16 @@ updated: 2026-12-27
 
 <section data-faq>
 <h2 id="not-compatible">提示“App Not Compatible”（App 不兼容）怎么办？</h2>
-<p>把 iAuth 更新到 0.4.4 或更高版本。App Store 会把这台手机当作 Mac，而有些开发者没有向 Mac 提供自己的 iPhone App，例如微信。从 0.4.4 起，iAuth 遇到这种拒绝时，会改用 Apple Configurator（Apple 的 iPhone 管理工具）使用的渠道获取 iPhone 版本。</p>
-<p>这个渠道有单独的登录状态，在 App Store 里输入密码时建立。如果更新后仍有这个提示，请在 App Store 中退出登录，重新登录后再下载。</p>
+<p>请把 iAuth 更新到最新版本。App Store 会把这台手机当作 Mac，而有些开发者没有向 Mac 提供自己的 iPhone App，例如微信。iAuth 遇到这种拒绝时，会改用 Apple Configurator（Apple 的 iPhone 管理工具）使用的渠道获取 iPhone 版本。</p>
+<p>这个渠道有单独的登录状态，在 App Store 里输入密码时建立，过一段时间会被 Apple 终止。需要重新登录时，App Store 会提示<b>需要在 iAuth 中登录</b>。</p>
 </section>
-<h3 id="configurator">仍然提示不兼容：检查 Configurator 登录状态</h3>
-<p>在 iDroid 的 Safari 中打开 <code>http://127.0.0.1:6969/v1/configurator/status</code>。如果 <code>authenticated</code> 是 <code>false</code>，可能是 Apple 要求为这个渠道输入验证码。可以在终端里完成：</p>
+<h3 id="configurator">为仅限 iPhone 的 App 登录</h3>
 <ol class="steps">
-<li>从 Irisin 安装终端（例如 NewTerm）和 <code>curl</code>，然后运行：
-<pre><code>curl --data @- -H 'Content-Type: application/json' http://127.0.0.1:6969/v1/configurator/auth</code></pre></li>
-<li>把下面这行换成自己的账户信息后输入，按回车，再按 Control-D。这样输入，密码不会留在终端的历史记录里。
-<pre><code>{"email":"you@example.com","password":"你的密码"}</code></pre></li>
-<li>如果返回结果中 <code>needs_2fa</code> 是 <code>true</code>，请再运行一次命令，并加上收到的验证码：
-<pre><code>{"email":"you@example.com","password":"你的密码","code":"123456"}</code></pre></li>
+<li>打开 <b>iAuth</b> App，在<b>仅限 iPhone 的 App</b> 下点<b>登录以下载…</b></li>
+<li>输入 App Store 所用账户的邮箱和密码；如果 Apple 要求，再输入双重认证的验证码。</li>
+<li>尽快回到 App Store 重新下载，以免登录状态又被 Apple 终止。</li>
 </ol>
-<p>iAuth 会把密码发给 Apple，只保存 Apple 返回的登录状态。</p>
+<p>iAuth 会把密码发给 Apple，只保存 Apple 返回的登录状态。如果 iAuth 显示<b>已登录</b>，但 App 仍被拒绝，请在那里再登录一次。</p>
 
 <section data-faq>
 <h2 id="change-country">怎样切换 App Store 的国家或地区？</h2>
@@ -46,7 +43,8 @@ updated: 2026-12-27
 
 <h2 id="limits">目前还不行的</h2>
 <ul>
-<li>在其他 App 里<b>通过 Apple 登录</b>：已经登录了，App 仍提示到“设置”中登录。请先用手机号或邮箱登录。<a href="{{github}}/issues/4">Issue #4</a></li>
-<li><b>Apple Music</b> 一直加载。<a href="{{github}}/issues/9">Issue #9</a></li>
-<li>提示 <b>“This application requires macOS 15.2 or later”</b> 的 App。<a href="/zh/troubleshooting/#macos-version">目前了解的情况</a></li>
+<li><b>通过 Apple 登录</b>从 0.8.0 版起在部分 App 中可用。如果某个 App 里不行，请先用手机号或邮箱登录。</li>
+<li><b>Apple Music</b> 一直加载。</li>
+<li><b>Game Center</b> 无法登录。<a href="{{github}}/issues/57">Issue #57</a></li>
+<li>收不到 App 服务器发来的<b>推送通知</b>。</li>
 </ul>

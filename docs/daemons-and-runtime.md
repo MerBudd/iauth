@@ -2,7 +2,7 @@
 
 `AuthCompat.dylib` talks to the local daemons (`idroid-anisetted`, `idroid-nacd`, `idroid-fairplayd`) over plain POSIX sockets so `NSURLSession` hooks never re-enter.
 
-All three daemons answer `403` to browser requests: ones with `Origin`, with a `Sec-Fetch-Site` other than `none`, or with a `Host` that is not loopback (`src/local_request_guard.h`).
+All three daemons answer `403` to browser requests: ones with `Origin`, with a `Sec-Fetch-Site` other than `none`, or with a `Host` that is not loopback (`src/local_request_guard.h`). An address typed into Safari's address bar still works. Routes that erase something accept `POST` (or `DELETE` for `/md`) only.
 
 `<jbroot>` is the root of the bootstrap: `/var/jb` on rootless, a `.jbroot-*` directory on RootHide, where a terminal shows it as `/`. See [Bootstraps](architecture.md#bootstraps).
 
@@ -59,9 +59,9 @@ source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` 
 in-process local file browser (auto-detecting `.fpauth`/`IPATFPA1`/16-byte files under **On My iPhone**,
 `iAuth` `Documents`, `iDroidShare`, Downloads, and `<jbroot>/tmp`, with folder navigation, manual path input,
 and "Open in iAuth" support via `scene:openURLContexts:`) and POSTs its bytes, shows the status, and erases
-with the same API. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process
+with the same API. Its *iPhone-only apps* section uses `/v1/configurator/status` and `/v1/configurator/auth` of `idroid-anisetted`. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process
 `DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries
-unsupported FPFS ACLs on iDroid.
+FPFS ACLs, which iDroid doesn't support before `0.14.1`.
 Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
 Its texts are in `<language>.lproj/Localizable.strings` with the English text as the key, in the languages
 iDroid is translated into; `tests/test_app_localizations.py` checks that none is missing. `AuthCompat` reads

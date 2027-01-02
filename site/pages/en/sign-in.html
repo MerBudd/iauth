@@ -3,7 +3,7 @@ description: Sign in to an Apple Account with two-factor authentication on iDroi
 heading: Sign in to your Apple Account and iCloud
 nav: Sign in
 lede: With iAuth installed, you sign in through iOS Settings as on an iPhone, including the two-factor code. No Mac is involved.
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 <h2 id="before">Before you start</h2>
 <ul>
@@ -17,7 +17,7 @@ updated: 2026-12-30
 <ol class="steps">
 <li>In iOS, open <b>Settings</b> and tap the sign-in entry at the top.</li>
 <li>Enter your Apple Account <b>email address</b>, then your password. Avoid signing in with a phone number, which can fail with “Verification Failed”.</li>
-<li>Enter the six-digit code from your trusted device or text message.</li>
+<li>Enter the six-digit code from your trusted device or text message. If Apple sends it to a “MacBook Pro” you don't have, that is this phone: tap <b>Didn't get a code?</b> and choose a text message.</li>
 <li>Keep the screen open until the sign-in finishes. The first time takes longer, as explained below.</li>
 </ol>
 
@@ -40,7 +40,7 @@ updated: 2026-12-30
 
 <h2 id="reset">Start over with a new device identity</h2>
 <p>If sign-in keeps failing, you can delete what iAuth has saved. It then introduces itself to Apple as a new device.</p>
-<div class="note warn"><p>The next iCloud sign-in downloads the 55 MB from Apple again. An authorization you imported for encrypted apps is kept.</p></div>
+<div class="note warn"><p>The next iCloud sign-in downloads the 55 MB from Apple again, and you have to sign in again for iPhone-only apps. An authorization you imported for encrypted apps is kept.</p></div>
 <ol class="steps">
 <li>If you are signed in, sign out first.</li>
 <li>Install a terminal from Irisin, such as NewTerm, and run this on RootHide:

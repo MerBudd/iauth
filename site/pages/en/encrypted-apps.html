@@ -3,7 +3,7 @@ description: Export a FairPlay authorization (.fpauth) from your own Apple silic
 heading: Open encrypted App Store apps
 nav: Encrypted apps
 lede: App Store apps are encrypted for your Apple Account. Export an authorization once from your own Mac or jailbroken iPhone, import it in the iAuth app, and iDroid can open the apps you download.
-updated: 2026-12-26
+updated: 2027-01-02
 ---
 <section data-faq>
 <h2 id="what-is-fpauth">What is a .fpauth file?</h2>
@@ -55,34 +55,20 @@ sudo ./ipadownload-fpauth -f -o ./authorization.fpauth</code></pre>
 
 <h2 id="import">Import it in the iAuth app</h2>
 <ol class="steps">
-<li>Open <b>iAuth</b> on the Home Screen and tap <b lang="zh-Hans">选择授权文件…</b> (choose authorization file).</li>
-<li>Your file is listed under <b lang="zh-Hans">已发现的授权文件</b> (authorization files found). Tap it.</li>
-<li>The card at the top now says <b lang="zh-Hans">授权已导入</b> (authorization imported).</li>
+<li>Open <b>iAuth</b> on the Home Screen and tap <b>Choose Authorization File</b>.</li>
+<li>Your file is listed under <b>Authorization Files Found</b>. Tap it. If it isn't, look for it under <b>Browse Folders</b>.</li>
+<li>The card at the top now says <b>Authorization imported</b>.</li>
 <li>Delete the copies you left in Files and on Android.</li>
 </ol>
-<p>The app's interface is in Chinese. These are the labels you need:</p>
-<div class="scroll">
-<table>
-<thead><tr><th scope="col">In the app</th><th scope="col">Meaning</th></tr></thead>
-<tbody>
-<tr><td lang="zh-Hans">选择授权文件…</td><td>Choose authorization file</td></tr>
-<tr><td lang="zh-Hans">刷新状态</td><td>Refresh status</td></tr>
-<tr><td lang="zh-Hans">清除授权</td><td>Erase authorization</td></tr>
-<tr><td lang="zh-Hans">手动输入文件路径…</td><td>Enter a file path by hand</td></tr>
-<tr><td lang="zh-Hans">尚未导入授权</td><td>No authorization imported yet</td></tr>
-<tr><td lang="zh-Hans">授权已导入</td><td>Authorization imported</td></tr>
-<tr><td lang="zh-Hans">无法连接 idroid-fairplayd</td><td>Service not running: restart iDroid</td></tr>
-</tbody>
-</table>
-</div>
+<p>The app uses your iOS language if iDroid is translated into it, and English otherwise.</p>
 
 <h2 id="reinstall">Install your apps again</h2>
 <p>Delete any app that did not open and download it again from the App Store. iAuth decrypts apps while they are being installed, so an app installed before the import stays encrypted. Large apps need a little longer to install and some extra free space.</p>
 
 <section data-faq>
 <h2 id="still-closed">Why does an app still not open after importing?</h2>
-<p>Check these in order: the iAuth app says <span lang="zh-Hans">授权已导入</span> (authorization imported); you downloaded the app again after the import; and the App Store on iDroid uses the same Apple Account as the Mac or iPhone the file came from. If all three are true, the app itself may not run on iDroid yet.</p>
+<p>Check these in order: the iAuth app says “Authorization imported”; you downloaded the app again after the import; and the App Store on iDroid uses the same Apple Account as the Mac or iPhone the file came from. If all three are true, the app itself may not run on iDroid yet.</p>
 </section>
 
 <h2 id="remove">Remove the authorization</h2>
-<p>Tap <b lang="zh-Hans">清除授权</b> (erase authorization) in the iAuth app. This deletes the saved file and temporary decrypted copies. Apps you already installed stay.</p>
+<p>Tap <b>Erase Authorization</b> in the iAuth app. This deletes the saved file and temporary decrypted copies. Apps you already installed stay.</p>
