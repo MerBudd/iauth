@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- macOS with Xcode iOS SDK (`xcrun --sdk iphoneos --show-sdk-path`, targeting `iOS 27.0+`)
+- macOS with Xcode iOS SDK (`xcrun --sdk iphoneos --show-sdk-path`, targeting `iOS 27.0+`). Xcode may be on another drive, also one with spaces in its name.
 - `cmake`, `git`, `curl`, `python3` (optional: `ninja` for faster Unicorn builds)
 - `adb` (only required for deploying to a connected Android device with `./deploy.sh`)
 

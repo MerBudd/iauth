@@ -3,7 +3,7 @@ description: Fixes for iAuth on iDroid: no effect after installing, ICLOUD_UNSUP
 heading: Fix problems with iAuth
 nav: Help
 lede: Find the message or symptom you see. If you haven't yet, first <a href="/install/#update">update iAuth</a>, check that tweak injection is on, and restart iDroid completely. That solves most cases.
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 <section data-faq>
 <h2 id="no-effect">iAuth is installed but nothing changed</h2>
@@ -28,37 +28,47 @@ updated: 2026-12-30
 <li>If you have a real Apple device (such as an iPhone), an Apple Account already signed in and used there is more likely to succeed.</li>
 <li>Update iAuth, restart iDroid completely, and <a href="/sign-in/#reset">start over with a new device identity</a> (this worked for some users and not for others).</li>
 </ol>
-<p>If it stays, add your logs to <a href="{{github}}/issues/1">issue #1</a>.</p>
+<p>If it stays after you accepted the terms, add your logs to <a href="{{github}}/issues/62">issue #62</a>.</p>
 </section>
 
 <section data-faq>
 <h2 id="verification-failed">“Verification Failed: An unknown error occurred.”</h2>
-<p>Sign in with your Apple Account <b>email address</b> rather than a phone number: phone-number sign-in can trigger Apple error 433 / -29004 even when iAuth is working normally. If you have a VPN or proxy active, turn it off and retry. If every account fails on the same iDroid instance, Apple may have flagged the virtual serial number: choose a new random serial number in iDroid's settings, then <a href="/sign-in/#reset">start over with a new device identity</a>.</p>
+<p>Update iAuth to 0.9.0 or later and restart iDroid: with earlier versions, Apple often refused the new device identity, which ended in this message. Sign in with your Apple Account <b>email address</b> rather than a phone number: phone-number sign-in can trigger Apple error 433 / -29004 even when iAuth is working normally. If you have a VPN or proxy active, turn it off and retry. If every account fails on the same iDroid instance, Apple may have flagged the virtual serial number: choose a new random serial number in iDroid's settings, then <a href="/sign-in/#reset">start over with a new device identity</a>.</p>
 </section>
 
 <section data-faq>
 <h2 id="stuck">Sign-in never finishes</h2>
-<p>On the first iCloud sign-in, wait a few minutes: iAuth downloads about 55 MB from Apple. If it is still spinning, check that Safari in iDroid can open websites, restart iDroid and try again. Use iAuth 0.4.5 or later, which ends a sign-in with an error when Apple keeps refusing it instead of trying forever. If nothing helps, <a href="/sign-in/#reset">start over with a new device identity</a>.</p>
+<p>On the first iCloud sign-in, wait a few minutes: iAuth downloads about 55 MB from Apple. If it is still spinning, check that Safari in iDroid can open websites, restart iDroid and try again. If nothing helps, <a href="/sign-in/#reset">start over with a new device identity</a>.</p>
 </section>
 
 <section data-faq>
 <h2 id="sign-out">Sign Out is gray: “must be connected to the Internet”</h2>
-<p>Update iDroid to a build newer than 0.12.0. In 0.12.0, iOS does not learn that the phone is online, so it blocks signing out. The fix (<a href="https://github.com/tiann/iDroid/pull/4766">iDroid #4766</a>) is in beta builds published since 24 December 2026. In iDroid's settings, open <b>About and updates</b>, turn on <b>Beta builds</b> and tap <b>Check for updates</b>.</p>
+<p>Update iDroid to 0.13.0 or later. In 0.12.0, iOS does not learn that the phone is online, so it blocks signing out. The fix (<a href="https://github.com/tiann/iDroid/pull/4766">iDroid #4766</a>) is included since then. In iDroid's settings, open <b>About and updates</b> and tap <b>Check for updates</b>.</p>
 </section>
 
 <section data-faq>
 <h2 id="password-nothing">The App Store asks for my password, then nothing happens</h2>
-<p>Update both iAuth and iDroid, as for the gray Sign Out button; the two were reported together on iDroid 0.12.0. Then sign out of the App Store, sign in again and retry. If it continues, add your logs to <a href="{{github}}/issues/9">issue #9</a>.</p>
+<p>Update iAuth to 0.9.0 or later and restart iDroid. Earlier versions could leave the purchase unfinished after the password, above all when Apple slowed down the password check. If the App Store shows <b>Sign In with iAuth</b>, <a href="/app-store/#configurator">sign in in the iAuth app</a> and download the app again. If nothing happens even then, <a href="#logs">report it with your logs</a>.</p>
+</section>
+
+<section data-faq>
+<h2 id="media-purchases">Media &amp; Purchases says “Cannot Connect”</h2>
+<p>Update iAuth to 0.8.1 or later and restart iDroid. The page under <b>Settings → [your name] → Media &amp; Purchases</b> now asks for your password when the store sign-in has expired, and then loads.</p>
 </section>
 
 <section data-faq>
 <h2 id="not-compatible">“App Not Compatible” or “not compatible with your Mac”</h2>
-<p>Update iAuth to 0.4.4 or later, which gets iPhone-only apps another way. If the message stays, <a href="/app-store/#configurator">check the Configurator session</a>.</p>
+<p>Update iAuth to the current version, which gets iPhone-only apps another way. If the message stays, <a href="/app-store/#configurator">sign in for iPhone-only apps</a> in the iAuth app and download the app again.</p>
 </section>
 
 <section data-faq>
 <h2 id="macos-version">“This application requires macOS 15.2 or later”</h2>
-<p>There is no confirmed fix yet. The App Store treats this phone as a Mac, and some apps ask for a newer macOS than the one iAuth reports to the store. Please add the app's name to <a href="{{github}}/issues/3">issue #3</a>.</p>
+<p>Update iAuth to 0.8.0 or later. The App Store treats this phone as a Mac, and earlier versions named an old macOS when getting an app.</p>
+</section>
+
+<section data-faq>
+<h2 id="update-reverts">Update in the App Store spins, then nothing happens</h2>
+<p>Update iAuth to 0.9.0 or later. Apple refuses the App Store's update request from this phone; iAuth now downloads the new version another way. That needs the <a href="/app-store/#configurator">sign-in for iPhone-only apps</a> in the iAuth app.</p>
 </section>
 
 <section data-faq>
@@ -68,7 +78,7 @@ updated: 2026-12-30
 
 <section data-faq>
 <h2 id="sign-in-with-apple">An app says to sign in to Apple Account in Settings, but I am signed in</h2>
-<p>Sign in with Apple inside other apps does not work yet. Use the app's phone or email sign-in instead. Progress is in <a href="{{github}}/issues/4">issue #4</a>.</p>
+<p>Update iAuth to 0.8.0 or later and restart iDroid: since then, Sign in with Apple works in some apps, such as Goodnotes. If it still fails in an app, use the app's phone or email sign-in and <a href="#logs">report it</a> with the app's name.</p>
 </section>
 
 <section data-faq>

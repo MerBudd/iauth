@@ -3,7 +3,7 @@ description: 在 iDroid 中登录 Apple 账户并通过双重认证的步骤，�
 heading: 登录 Apple 账户和 iCloud
 nav: 登录账户
 lede: 装好 iAuth 后，在 iOS 的“设置”里登录，步骤和 iPhone 上一样，包括输入双重认证的验证码。全程不需要 Mac。
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 <h2 id="before">开始之前</h2>
 <ul>
@@ -17,7 +17,7 @@ updated: 2026-12-30
 <ol class="steps">
 <li>在 iOS 中打开<b>设置</b>，点最上方的登录入口。</li>
 <li>输入 Apple 账户的<b>邮箱地址</b>，再输入密码。请尽量不要用手机号作为用户名登录，手机号路径可能会触发“验证失败”。</li>
-<li>输入受信任设备或短信收到的六位验证码。</li>
+<li>输入受信任设备或短信收到的六位验证码。如果 Apple 把验证码发到了一台你没有的“MacBook Pro”，那其实就是这台手机：请点<b>没有收到验证码？</b>，改用短信接收。</li>
 <li>停留在这个页面，等登录完成。第一次会比较久，原因见下文。</li>
 </ol>
 
@@ -40,7 +40,7 @@ updated: 2026-12-30
 
 <h2 id="reset">换一个设备身份重新开始</h2>
 <p>如果一直登录失败，可以删除 iAuth 保存的数据，之后它会以一台新设备的身份向 Apple 登录。</p>
-<div class="note warn"><p>下次登录 iCloud 时，需要重新从 Apple 下载那 55 MB。为加密 App 导入的授权会保留。</p></div>
+<div class="note warn"><p>下次登录 iCloud 时，需要重新从 Apple 下载那 55 MB；下载只支持 iPhone 的 App 也要重新登录。为加密 App 导入的授权会保留。</p></div>
 <ol class="steps">
 <li>如果已经登录，请先退出登录。</li>
 <li>从 Irisin 安装一个终端，例如 NewTerm。RootHide 环境运行：

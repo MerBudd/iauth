@@ -19,15 +19,15 @@
 
 | Path | Role |
 | --- | --- |
-| `src/auth_compat.mm` (~5.6k LOC) | ObjC hooks for AuthKit, AppleAccount, Keychain/CDP, MobileActivation, Storefront, AMS, Mescal, KBSYNC, purchase, download, and `installd` verification of freshly decrypted Mach-O binaries. |
-| `src/idroid_anisetted.mm` (~1.5k LOC) | Local HTTP daemon (`:6969`) for GSA Anisette, Store AMD, per-DSID MD, KBSYNC, SAP-200 (`apple-auth` + MbedTLS). |
-| `src/idroid_nacd.mm` (~1.5k LOC) | Standalone on-device Absinthe/NAC daemon (`:19836`, pure `arm64`, Unicorn W^X + `iOSStore`). |
+| `src/auth_compat.mm` (~7.3k LOC) | ObjC hooks for AuthKit, AppleAccount, Keychain/CDP, MobileActivation, Storefront, AMS, Mescal, KBSYNC, purchase, download, and `installd` verification of freshly decrypted Mach-O binaries. |
+| `src/idroid_anisetted.mm` (~2.7k LOC) | Local HTTP daemon (`:6969`) for GSA Anisette, Store AMD, per-DSID MD, KBSYNC, SAP-200 (`apple-auth` + MbedTLS), and the Apple Configurator session. |
+| `src/idroid_nacd.mm` (~1.6k LOC) | Standalone on-device Absinthe/NAC daemon (`:19836`, pure `arm64`, Unicorn W^X + `iOSStore`). |
 | `src/idroid_fairplayd.mm` | Offline FairPlay IPA decrypt daemon (`:6968`, pure `arm64`): user-imported `.fpauth`/iPhone credential, iOSStore `fairplay` engine, SINF injection, local asset serving & decrypted SHA-256 registry. |
 | `src/idroid_importer.m` | Standalone UIKit **iAuth** app (`Applications/AppleAuthImporter.app`): in-process local file browser → `idroid-fairplayd` import, status, erase; Configurator session sign-in with 2FA code → `idroid-anisetted`. |
-| `src/function_hooks.mm` (~200 LOC) | C function hooks inside `AuthCompat.dylib`, installed with ElleKit's `MSHookFunction` (Keychain `akpu->cku`, FairPlay Mach/XPC short-circuit). |
-| `src/jbroot.h`, `src/daemon_setup.h` | Bootstrap root lookup (RootHide / rootless); the directories and stderr log a daemon prepares at start. |
+| `src/function_hooks.mm` (~350 LOC) | C function hooks inside `AuthCompat.dylib`, installed with ElleKit's `MSHookFunction` (Keychain `akpu->cku` and repair, FairPlay Mach/XPC short-circuit). |
+| `src/jbroot.h`, `src/daemon_setup.h`, `src/local_request_guard.h` | Bootstrap root lookup (RootHide / rootless); the directories and stderr log a daemon prepares at start; rejecting browser requests to the daemons. |
 | `src/selftest.m` (~70 LOC) | On-device smoke test for `:6969` endpoints, `:6968` status, & `AKAnisetteProvisioningController`. |
-| `pkg/var/jb/...` | LaunchDaemon plists (`anisetted`, `nacd`, `fairplayd`), `AuthCompat.plist` allowlist, and the `AppleAuthImporter.app` bundle (`Info.plist`, icons, PkgInfo). |
+| `pkg/var/jb/...` | LaunchDaemon plists (`anisetted`, `nacd`, `fairplayd`), `AuthCompat.plist` allowlist, and the `AppleAuthImporter.app` bundle (`Info.plist`, icons, PkgInfo, translations). |
 | `tools/` | `macos_nac_relay.m` (Mac loopback NAC fallback) and `nac_arm64_proto.cpp` (host ARM64 NAC prototype CLI). |
 | `scripts/build_sileo_repo.py`, `scripts/build_site.py`, `repo/`, `site/`, `.github/workflows/` | APT repo generator (for Irisin and Sileo), `iauth.cc` website (pages and guides in `site/`, English and Chinese; assets/depiction in `repo/`), and GitHub Actions release (`release.yml`) & Pages (`sileo-repo.yml`) workflows. |
 | `DEBIAN/control`, `build.sh`, `scripts/pack_deb.py`, `build_deps.sh`, `fetch_deps.sh`, `deploy.sh` | Packaging metadata, dependency fetching/patching, cross-build, and adb deploy scripts. |
@@ -38,7 +38,7 @@
 ./build.sh                                          # Fetch deps (if needed), compile, lint plists, pack both .debs
 ANDROID_SERIAL=<serial> ./deploy.sh --build         # Build & install onto connected iDroid Android device
 plutil -lint pkg/var/jb/Library/LaunchDaemons/*.plist pkg/var/jb/usr/lib/TweakInject/AuthCompat.plist
-python3 -m unittest discover -s tests               # Repo generator, website, bootstrap root lookup
+python3 -m unittest discover -s tests               # Repo generator, website, translations, tweak filter, bootstrap root lookup, request guard
 ```
 
 ## Progressive Disclosure — Read Only What Your Task Needs

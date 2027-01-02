@@ -3,7 +3,7 @@ description: How to install the bootstrap and turn on tweak injection in iDroid,
 heading: Install iAuth on iDroid
 nav: Install
 lede: Install the bootstrap and turn on tweak injection in iDroid, add <code>{{repo_url}}</code> to Irisin, install <strong>iDroid Apple Auth</strong>, then restart iDroid completely.
-updated: 2026-12-28
+updated: 2027-01-02
 ---
 <h2 id="before">Before you start</h2>
 <ul>
@@ -43,8 +43,8 @@ updated: 2026-12-28
 
 <h2 id="check">Check that it is running</h2>
 <ul>
-<li>A new app named <b>iAuth</b> is on the Home Screen. Its interface is in Chinese. If the card at the top says <b lang="zh-Hans">尚未导入授权</b> (“no authorization imported yet”), its background service is running and all is well. If it says <b lang="zh-Hans">无法连接 idroid-fairplayd</b> (“cannot connect”), restart iDroid again.</li>
-<li>In Safari inside iDroid, open <code>http://127.0.0.1:6969/health</code>. A page of text starting with <code>{</code> means the sign-in service is running. It includes your virtual device's identifiers, so don't post it publicly.</li>
+<li>A new app named <b>iAuth</b> is on the Home Screen. If the card at the top says <b>No authorization imported</b>, its background service is running and all is well. If it says <b>Can't reach idroid-fairplayd</b>, restart iDroid again.</li>
+<li>In Safari inside iDroid, type <code>http://127.0.0.1:6969/health</code> in the address bar. A page of text starting with <code>{</code> means the sign-in service is running. It includes your virtual device's identifiers, so don't post it publicly.</li>
 </ul>
 <p>Next: <a href="/sign-in/">sign in to your Apple Account</a>.</p>
 
@@ -68,6 +68,6 @@ updated: 2026-12-28
 <h2 id="uninstall">Uninstall</h2>
 <ol class="steps">
 <li>Sign out in iOS <b>Settings</b> first. Signing out relies on iAuth, so do it while the package is still there.</li>
-<li>If you imported an authorization, open the <b>iAuth</b> app and tap <b lang="zh-Hans">清除授权</b> (“erase authorization”).</li>
+<li>If you imported an authorization, open the <b>iAuth</b> app and tap <b>Erase Authorization</b>.</li>
 <li>Remove <b>iDroid Apple Auth</b> in Irisin and restart iDroid.</li>
 </ol>

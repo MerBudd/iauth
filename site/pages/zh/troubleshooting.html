@@ -3,7 +3,7 @@ description: iDroid 上使用 iAuth 的常见问题：装了没反应、ICLOUD_U
 heading: iAuth 常见问题
 nav: 排错
 lede: 按你看到的提示或现象查找。动手之前，先<a href="/zh/install/#update">更新 iAuth</a>，确认插件注入已打开，并完全重启 iDroid，多数问题这样就能解决。
-updated: 2026-12-30
+updated: 2027-01-02
 ---
 <section data-faq>
 <h2 id="no-effect">装了 iAuth 却没有任何变化</h2>
@@ -28,37 +28,47 @@ updated: 2026-12-30
 <li>如果有真机（如 iPhone），先在真实 Apple 设备上登录并使用过同一账户，通常会更容易通过。</li>
 <li>更新 iAuth 并彻底重启 iDroid，然后<a href="/zh/sign-in/#reset">换一个设备身份重新开始</a>（有用户这样解决了，也有用户反馈无效）。</li>
 </ol>
-<p>如果仍然出现，请把日志补充到 <a href="{{github}}/issues/1">issue #1</a>。</p>
+<p>如果接受条款后仍然出现，请把日志补充到 <a href="{{github}}/issues/62">issue #62</a>。</p>
 </section>
 
 <section data-faq>
 <h2 id="verification-failed">提示“验证失败：发生未知错误”</h2>
-<p>请改用 Apple 账户的<b>邮箱地址</b>而不是手机号作为用户名登录：即使 iAuth 一切正常，手机号路径也可能触发 Apple 返回 433 / -29004 导致验证失败。如果开了 VPN 或代理，请先关闭重试。如果换不同账号在这台 iDroid 上都报此错误，可能是当前虚拟序列号已被 Apple 限制：请在 iDroid 设置里重新随机一个序列号，然后<a href="/zh/sign-in/#reset">换一个设备身份重新开始</a>。</p>
+<p>请把 iAuth 更新到 0.9.0 或更高版本，并重启 iDroid：在更早的版本中，Apple 经常拒绝新的设备身份，最后就会出现这个提示。请改用 Apple 账户的<b>邮箱地址</b>而不是手机号作为用户名登录：即使 iAuth 一切正常，手机号路径也可能触发 Apple 返回 433 / -29004 导致验证失败。如果开了 VPN 或代理，请先关闭重试。如果换不同账号在这台 iDroid 上都报此错误，可能是当前虚拟序列号已被 Apple 限制：请在 iDroid 设置里重新随机一个序列号，然后<a href="/zh/sign-in/#reset">换一个设备身份重新开始</a>。</p>
 </section>
 
 <section data-faq>
 <h2 id="stuck">登录一直转圈</h2>
-<p>首次登录 iCloud 请多等几分钟，iAuth 正在从 Apple 下载约 55 MB。如果还在转圈，先确认 iDroid 里的 Safari 能打开网页，再重启 iDroid 重试。请使用 iAuth 0.4.5 或更高版本：Apple 持续拒绝时，它会报错结束，而不是一直重试。都不行的话，<a href="/zh/sign-in/#reset">换一个设备身份重新开始</a>。</p>
+<p>首次登录 iCloud 请多等几分钟，iAuth 正在从 Apple 下载约 55 MB。如果还在转圈，先确认 iDroid 里的 Safari 能打开网页，再重启 iDroid 重试。都不行的话，<a href="/zh/sign-in/#reset">换一个设备身份重新开始</a>。</p>
 </section>
 
 <section data-faq>
 <h2 id="sign-out">“退出登录”是灰色的，提示必须连接到互联网</h2>
-<p>把 iDroid 更新到比 0.12.0 更新的版本。在 0.12.0 中，iOS 不知道手机已经联网，所以不允许退出登录。修复（<a href="https://github.com/tiann/iDroid/pull/4766">iDroid #4766</a>）包含在 2026 年 12 月 24 日之后发布的测试版中。在 iDroid 设置里进入<b>关于与更新</b>，打开<b>接收测试版</b>，再点<b>检查更新</b>。</p>
+<p>把 iDroid 更新到 0.13.0 或更高版本。在 0.12.0 中，iOS 不知道手机已经联网，所以不允许退出登录。修复（<a href="https://github.com/tiann/iDroid/pull/4766">iDroid #4766</a>）已包含在 0.13.0 中。在 iDroid 设置里进入<b>关于与更新</b>，点<b>检查更新</b>。</p>
 </section>
 
 <section data-faq>
 <h2 id="password-nothing">在 App Store 输入密码后没有反应</h2>
-<p>和“退出登录”变灰一样，请把 iAuth 和 iDroid 都更新到最新；这两个问题是在 iDroid 0.12.0 上一起被反馈的。更新后在 App Store 中退出登录，重新登录再试。如果问题还在，请把日志补充到 <a href="{{github}}/issues/9">issue #9</a>。</p>
+<p>请把 iAuth 更新到 0.9.0 或更高版本，并重启 iDroid。在更早的版本中，输入密码后购买可能没有完成，在 Apple 限制密码验证频率时尤其常见。如果 App Store 提示<b>需要在 iAuth 中登录</b>，请<a href="/zh/app-store/#configurator">在 iAuth App 中登录</a>，再重新下载。如果还是没有反应，请<a href="#logs">附上日志反馈</a>。</p>
+</section>
+
+<section data-faq>
+<h2 id="media-purchases">“媒体与购买项目”提示无法连接</h2>
+<p>请把 iAuth 更新到 0.8.1 或更高版本，并重启 iDroid。商店的登录状态过期后，<b>设置 → [你的名字] → 媒体与购买项目</b>现在会要求输入密码，然后正常加载。</p>
 </section>
 
 <section data-faq>
 <h2 id="not-compatible">提示“App Not Compatible”或“与你的 Mac 不兼容”</h2>
-<p>把 iAuth 更新到 0.4.4 或更高版本，它会换一种方式获取只支持 iPhone 的 App。如果提示还在，请<a href="/zh/app-store/#configurator">检查 Configurator 登录状态</a>。</p>
+<p>把 iAuth 更新到最新版本，它会换一种方式获取只支持 iPhone 的 App。如果提示还在，请<a href="/zh/app-store/#configurator">在 iAuth App 中为仅限 iPhone 的 App 登录</a>，再重新下载。</p>
 </section>
 
 <section data-faq>
 <h2 id="macos-version">提示“This application requires macOS 15.2 or later”</h2>
-<p>目前没有确认有效的解决办法。App Store 会把这台手机当作 Mac，而有些 App 要求的 macOS 版本比 iAuth 向商店报告的更新。请把 App 的名字补充到 <a href="{{github}}/issues/3">issue #3</a>。</p>
+<p>请把 iAuth 更新到 0.8.0 或更高版本。App Store 会把这台手机当作 Mac，而更早的版本在获取 App 时报告的 macOS 版本太旧。</p>
+</section>
+
+<section data-faq>
+<h2 id="update-reverts">在 App Store 点“更新”，转几圈后没有反应</h2>
+<p>请把 iAuth 更新到 0.9.0 或更高版本。Apple 会拒绝这台手机的更新请求，iAuth 现在会换一种方式下载新版本，这需要在 iAuth App 中<a href="/zh/app-store/#configurator">为仅限 iPhone 的 App 登录</a>。</p>
 </section>
 
 <section data-faq>
@@ -68,7 +78,7 @@ updated: 2026-12-30
 
 <section data-faq>
 <h2 id="sign-in-with-apple">已经登录了，App 仍提示“需要在‘设置’中登录 Apple 账户”</h2>
-<p>在其他 App 里通过 Apple 登录，目前还不支持。请先用手机号或邮箱登录该 App。进展见 <a href="{{github}}/issues/4">issue #4</a>。</p>
+<p>请把 iAuth 更新到 0.8.0 或更高版本，并重启 iDroid：从这一版起，“通过 Apple 登录”在部分 App（例如 Goodnotes）中可用。如果某个 App 仍然不行，请先用手机号或邮箱登录，并<a href="#logs">反馈</a>这个 App 的名字。</p>
 </section>
 
 <section data-faq>

@@ -36,15 +36,16 @@ flowchart LR
     AC["AuthCompat.dylib<br/>ObjC hooks: AuthKit / AA / CDP / MAD / AMS / Store<br/>C hooks: SecItemAdd/Update (akpu->cku),<br/>FairPlay Mach/XPC short-circuit"]
     TI -->|"dlopen by AuthCompat.plist"| AC
 
-    AUTH["Auth Processes<br/>akd, accountsd, appleaccountd,<br/>cdpd, mobileactivationd, Preferences"]
+    AUTH["Auth Processes<br/>akd, accountsd, appleaccountd,<br/>cdpd, mobileactivationd, cloudd, Preferences,<br/>Sign in with Apple UI services, ..."]
     STORE["Store & Install Processes<br/>AppStore, appstored, installd,<br/>amsaccountsd, itunesstored, storekitd, ..."]
-    IAUTH["AppleAuthImporter.app (iAuth)<br/>in-process local file browser"]
+    IAUTH["AppleAuthImporter.app (iAuth)<br/>authorization import,<br/>sign-in for iPhone-only apps"]
     AUTH --- AC
     STORE --- AC
     AC <-->|"POSIX HTTP<br/>127.0.0.1:6969"| ANISETTED
     AC <-->|"POSIX HTTP<br/>127.0.0.1:19836"| NACD
     AC <-->|"POSIX HTTP<br/>127.0.0.1:6968"| FPD
     IAUTH <-->|"HTTP (NSURLSession)<br/>127.0.0.1:6968"| FPD
+    IAUTH <-->|"HTTP (NSURLSession)<br/>127.0.0.1:6969"| ANISETTED
   end
 ```
 
@@ -52,7 +53,7 @@ flowchart LR
 
 | Installed Path | Source | Arch | Role |
 | --- | --- | --- | --- |
-| `<jbroot>/usr/libexec/idroid-anisetted` | `src/idroid_anisetted.mm` | `arm64e` | Local HTTP daemon (`127.0.0.1:6969`) providing GSA ADI Anisette, Store AMD, per-DSID Store V1 MD, KBSYNC, and SAP-200 Mescal signing backed by `apple-auth` + MbedTLS. |
+| `<jbroot>/usr/libexec/idroid-anisetted` | `src/idroid_anisetted.mm` | `arm64e` | Local HTTP daemon (`127.0.0.1:6969`) providing GSA ADI Anisette, Store AMD, per-DSID Store V1 MD, KBSYNC, SAP-200 Mescal signing, and the Apple Configurator session (sign-in, app lookup and acquisition) backed by `apple-auth` + MbedTLS. |
 | `<jbroot>/Library/LaunchDaemons/dev.idroid.ext.anisetted.plist` | `pkg/var/jb/Library/LaunchDaemons/...` | — | LaunchDaemon (`RunAtLoad`, `KeepAlive`) launching `idroid-anisetted --port 6969`. |
 | `<jbroot>/usr/libexec/idroid-nacd` | `src/idroid_nacd.mm` | `arm64` (non-PAC) | Standalone on-device Absinthe/NAC daemon (`127.0.0.1:19836`, pure `arm64` non-PAC for Unicorn ARM64 W^X JIT). Extracts & SHA-256-verifies macOS 27.0.1 (`26A434`) `AppleAccount` on demand from Apple's official restore archive via `WindySha/iOSStore` (`NSURLSession` Range client), runs `setup.icloud.com/setup/qualify/{cert,session}` with a deterministic synthetic Mac identity (`IOPower:/` omitted -> bitmask `0x03`), and serves `X-MMe-Nas-Qualify` signatures for iCloud login. |
 | `<jbroot>/Library/LaunchDaemons/dev.idroid.ext.nacd.plist` | `pkg/var/jb/Library/LaunchDaemons/...` | — | LaunchDaemon (`RunAtLoad`, `KeepAlive`) launching `idroid-nacd --port 19836`. |
@@ -61,7 +62,7 @@ flowchart LR
 | `<jbroot>/usr/lib/TweakInject/AuthCompat.dylib` | `src/auth_compat.mm`, `src/function_hooks.mm` | `arm64e` | Process-scoped C hooks (`MSHookFunction`) for the Keychain `akpu/SecAccessControl -> cku` remap and FairPlay IPC short-circuit, and ObjC hooks for AuthKit, AppleAccount, Keychain/CDP, MobileActivation, Storefront, AMS, Mescal, KBSYNC, purchase, download, and `installd` SHA-256 verification for freshly decrypted Mach-O binaries. |
 | `<jbroot>/usr/lib/TweakInject/AuthCompat.plist` | `pkg/var/jb/usr/lib/TweakInject/...` | — | Bundle/executable allowlist controlling which processes load `AuthCompat.dylib`. |
 | `<jbroot>/usr/libexec/idroid-auth-selftest` | `src/selftest.m` | `arm64e` | On-device smoke test checking `127.0.0.1:6969`, `127.0.0.1:6968`, and `AKAnisetteProvisioningController`. |
-| `<jbroot>/Applications/AppleAuthImporter.app` | `src/idroid_importer.m` | `arm64e` | Standalone UIKit **iAuth** app. Uses an in-process local file browser (auto-detecting `.fpauth` / 16-byte credentials across On My iPhone, iAuth Documents, iDroidShare, Downloads, and `<jbroot>/tmp`, plus manual path input and "Open in iAuth" from Files), calls `idroid-fairplayd` over loopback, shows status, and clears it. No root or entitlements required. |
+| `<jbroot>/Applications/AppleAuthImporter.app` | `src/idroid_importer.m` | `arm64e` | Standalone UIKit **iAuth** app. Uses an in-process local file browser (auto-detecting `.fpauth` / 16-byte credentials across On My iPhone, iAuth Documents, iDroidShare, Downloads, and `<jbroot>/tmp`, plus manual path input and "Open in iAuth" from Files), calls `idroid-fairplayd` over loopback, shows status, and clears it. Under *iPhone-only apps* it signs in to the Configurator session of `idroid-anisetted`, with a 2FA code if Apple wants one. Its texts are in `<language>.lproj/Localizable.strings`. No root or entitlements required. |
 
 ## Directory Layout
 
@@ -79,15 +80,19 @@ iauth/
 ├── patches/
 │   └── apple-auth-per-dsid.patch # Per-DSID Store V1 (X-Apple-MD) provisioning support on apple-auth v0.1.3
 ├── selftest.entitlements         # AuthKit client entitlements for idroid-auth-selftest
-├── pkg/var/jb/...                # Static LaunchDaemon & TweakInject filter plists (rootless layout)
+├── pkg/var/jb/...                # LaunchDaemon & TweakInject filter plists, iAuth app bundle & translations (rootless layout)
+├── scripts/                      # .deb packer, APT repository and website generators
+├── repo/, site/                  # Static files and pages of https://iauth.cc/
+├── tests/                        # Unit tests (python3 -m unittest discover -s tests)
 ├── src/
 │   ├── idroid_anisetted.mm       # Local Anisette / AMD / MD / KBSYNC / SAP-200 daemon (arm64e)
 │   ├── idroid_nacd.mm            # Standalone on-device Absinthe/NAC daemon (arm64 + Unicorn ARM64 + AppleAccount 26A434)
 │   ├── idroid_fairplayd.mm       # Offline FairPlay IPA decrypt daemon (arm64, user-imported authorization)
-│   ├── idroid_importer.m         # UIKit iAuth import app (arm64e)
+│   ├── idroid_importer.m         # UIKit iAuth app: authorization import, sign-in for iPhone-only apps (arm64e)
 │   ├── function_hooks.mm         # C function hooks via ElleKit (Keychain & FairPlay guard)
 │   ├── jbroot.h                  # Finds the bootstrap root (RootHide / rootless)
 │   ├── daemon_setup.h            # Directories and stderr log of the daemons
+│   ├── local_request_guard.h     # Tells the package's own requests to the daemons from a browser's
 │   ├── auth_compat.mm            # AuthKit / AA / CDP / MAD / AMS / Store ObjC compatibility tweak
 │   └── selftest.m                # On-device smoke-test binary
 ├── tools/
