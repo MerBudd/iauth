@@ -63,7 +63,7 @@
                  archiveSize:(unsigned long long)archiveSize
              diskSpaceNeeded:(unsigned long long)diskSpaceNeeded;
 - (void)setPercentComplete:(double)fraction;
-- (NSString*)name;
+- (BOOL)isComplete;
 @end
 
 @implementation IDroidNoRedirectDelegate
@@ -4890,8 +4890,6 @@ static void dd_show_download_progress(NSString* bid, double fraction) {
 // would start an install. appstored uses an empty promise of this kind itself ("fake-promise").
 static char kHomePromiseKey;
 
-static NSString* const kHomePromiseName = @"iAuth download";
-
 static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
   constexpr unsigned long long kClientAppStore = 1;  // IXClientAppStore
   id coordinator = dlTask ? get_ivar_obj(dlTask, "_coordinator") : nil;
@@ -4904,19 +4902,17 @@ static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {
     return nil;
   }
   if ([(id<IDroidInstallCoordinator>)coordinator hasAppAssetPromise]) {
-    // After a pause the stand-in is still there: go on with it, or the icon would stay where it was.
-    // One of appstored's own may hold data already: leave it alone.
+    // After a pause there is one: appstored runs its own, cancelled transfer once more, and that sets
+    // a promise which never gets any data. Nothing else would move the icon until the daemon is done,
+    // so the stand-in takes its place, as on the first attempt. Only a complete one has to stay.
     id current = [coordinator respondsToSelector:@selector(appAssetPromiseWithError:)]
         ? [(id<IDroidInstallCoordinator>)coordinator appAssetPromiseWithError:nil] : nil;
-    const bool ours = [current respondsToSelector:@selector(setPercentComplete:)] &&
-        [current respondsToSelector:@selector(name)] &&
-        [[(id<IDroidZipPromise>)current name] isEqual:kHomePromiseName];
-    logf("home screen progress %s", ours ? "goes on after a pause" : "left to appstored");
-    if (!ours) return nil;
-    objc_setAssociatedObject(dlTask, &kHomePromiseKey, current, OBJC_ASSOCIATION_RETAIN);
-    return current;
+    const bool replace = [current respondsToSelector:@selector(isComplete)] &&
+        ![(id<IDroidZipPromise>)current isComplete];
+    logf("home screen progress %s", replace ? "goes on after a pause" : "left to appstored");
+    if (!replace) return nil;
   }
-  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:kHomePromiseName
+  id<IDroidZipPromise> promise = [(id<IDroidZipPromise>)[cls alloc] initWithName:@"iAuth download"
                                                                           client:kClientAppStore
                                                              streamingZipOptions:@{}
                                                                      archiveSize:total
